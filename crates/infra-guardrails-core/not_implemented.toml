@@ -1,0 +1,35 @@
+# The legacy guardrail names that have no P8 driver, with the disposition, the reason, the public
+# source that was looked at and the date (design §8.20.10, plan "推迟项与研究更正"). A name listed
+# here is not registered: an instance naming it is refused at save time, and `xtask p8-guards`
+# and the test `guardrail_manifest::every_legacy_guardrail_name_is_accounted_for` keep this
+# file, the manifest and the legacy list in step. A name moves out of this file when its driver
+# is added to the manifest.
+#
+# `disposition = "retired"`: the vendor service ended or the vendor's own API moved to a driver
+# that is implemented (`replacement`). The save-time refusal names the replacement (code
+# `driver_retired_*`, `domain::guardrails::RETIRED_DRIVERS`, checked against this file by the
+# manifest test).
+# `disposition = "blocked"`: the driver cannot be built with what the gateway gives a driver.
+
+[[not_implemented]]
+id = "agent_365"
+disposition = "blocked"
+reason = "the OBO exchange needs the caller's inbound Entra token, and the gateway never hands a driver a credential: header names that can carry one (auth, token, bearer, key) are withheld from the request facts, and the driver egress is pinned to one origin so it cannot reach the Entra token endpoint; the evaluation endpoint, scope and request and answer JSON are also in no public vendor page"
+source = "https://learn.microsoft.com/en-us/azure/ai-gateway/policy-tool-threat"
+date = "2026-12-01"
+
+[[not_implemented]]
+id = "lakera"
+disposition = "retired"
+replacement = "lakera_v2"
+reason = "the legacy /v1/prompt_injection documentation pages are gone and the vendor marks it deprecated in favour of /v2/guard (lakera_v2 is implemented)"
+source = "https://docs.lakera.ai/docs/api"
+date = "2026-12-01"
+
+[[not_implemented]]
+id = "noma"
+disposition = "retired"
+replacement = "noma_v2"
+reason = "the reference implementation of the legacy API is deprecated since 2026-03-31 in favour of the v2 API (noma_v2 is implemented)"
+source = "https://docs.noma.security"
+date = "2026-12-01"

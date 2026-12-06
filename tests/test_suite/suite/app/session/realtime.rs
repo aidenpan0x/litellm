@@ -1,0 +1,1430 @@
+//! Turn billing of realtime sessions (plan P4 Task 10; design §8.18.5.2 to §8.18.5.4). D2
+//! exception: the upstream is the typed stub `StubRealtimeProvider`, whose events and usage
+//! numbers the cases choose to check this repository's settlement arithmetic and control flow; it
+//! imitates no provider's bytes. The Gemini Live events are built from the documented message
+//! shape (https://ai.google.dev/api/live, doc example, not recorded) and are replaced by
+//! recordings in the live case `e2e::p4_realtime_live`.
+
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
+use litellm_app::error::AppError;
+use litellm_app::session::{
+    ClientFrameKind, GeminiLiveEndpoint, RealtimeEndpoint, SessionConfig, SessionEnd,
+    SessionEndpoint, SessionOverrides, TranscriptionCheck, TranscriptionCx, TurnObservation,
+    UpstreamEventKind,
+};
+use litellm_domain::cost::apply::{PricingContext, apply};
+use litellm_domain::cost::catalog::parse_document;
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::{CatalogVersionId, DeploymentId, InstanceId, ModelGroupId};
+use litellm_domain::limits::{Budget, BudgetPeriod};
+use litellm_domain::money::{Money, Quantity};
+use litellm_domain::router::policy::{DeploymentParams, Endpoint};
+use litellm_domain::session::turn_bound::{TurnCtx, bound, window_seconds};
+use litellm_domain::usage::detail::EndpointFamily;
+use litellm_domain::usage::{ServiceUnit, Usage};
+use litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG;
+use litellm_ports::billing::BillingRepo;
+use litellm_ports::config::DeploymentRow;
+use litellm_ports::session::UpstreamEvent;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use ulid::Ulid;
+
+use super::StubRealtimeProvider;
+use super::{
+    MODEL, World, response_created, response_done, response_done_without_usage, text_usage,
+    user_text,
+};
+use crate::app::admission::e2e::{Setup, policy};
+use crate::app::inference::rig::price_content;
+use crate::support::bounded;
+
+const CAP: u32 = 512;
+
+/// A real catalog row billed by the second on the realtime wire (`input_cost_per_second`).
+const TRANSCRIBE_MODEL: &str = "gpt-realtime-whisper";
+
+/// The real catalog row of the Soniox realtime model (`input_cost_per_second`).
+const SONIOX_MODEL: &str = "soniox/stt-rt-v5";
+
+fn cfg() -> SessionConfig {
+    SessionConfig::default()
+}
+
+async fn open(case: &str) -> World {
+    World::open(case, Setup::default(), MODEL, Some(CAP)).await
+}
+
+/// The bound of one window of `MODEL` under `cfg`, from the real catalog row, with
+/// `injected_audio_seconds` of audio the provider sends itself.
+fn window_bound(cfg: &SessionConfig, transcription: bool, injected_audio_seconds: u64) -> Money {
+    let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+    let entry = doc.entry(MODEL).unwrap();
+    let price = PriceVersion {
+        catalog: CatalogVersionId::new(Ulid::new()),
+        overrides: OverridesRevision(0),
+    };
+    bound(
+        &TurnCtx {
+            prices: &entry.lowered.prices,
+            adjustments: &entry.lowered.adjustments,
+            at: jiff::Timestamp::now(),
+            context_tokens: entry.capabilities.max_input_tokens,
+            max_turn_window: cfg.limits.max_turn_window,
+            audio_tokens_per_second: cfg.audio_tokens_per_second,
+            max_output_tokens: Some(u64::from(CAP)),
+            transcription,
+            injected_audio_seconds,
+        },
+        &price,
+    )
+    .unwrap()
+    .amount
+}
+
+fn hard(amount: Money) -> Budget {
+    Budget {
+        hard_limit: Some(amount),
+        soft_limit: None,
+        period: BudgetPeriod::Month,
+    }
+}
+
+#[tokio::test]
+async fn next_turn_is_admitted_before_settle_commits() {
+    bounded(async {
+        let w = open("rt_boundary").await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| {
+            r.len() == 1 && r[0].state == "dispatched"
+        })
+        .await;
+        w.stub().push_json(response_created());
+        w.stub().push_json(response_done(text_usage(100, 20)));
+        let rows = w
+            .until(run.request, "window 0 settled and window 1 armed", |r| {
+                r.len() == 2 && r[0].settled_as("authoritative") && r[1].state == "dispatched"
+            })
+            .await;
+        assert_eq!(
+            rows[0].writer, rows[1].writer,
+            "window 0 settles and window 1 is armed by one transaction"
+        );
+        assert_eq!(run.client.next().await["type"], "response.created");
+        assert_eq!(run.client.next().await["type"], "response.done");
+        run.client.disconnect();
+        let summary = run.finished().await.unwrap();
+        assert_eq!((summary.turns, summary.end), (1, SessionEnd::ClientClosed));
+        w.close().await;
+    })
+    .await;
+}
+
+/// The dispatched operations the stub's connect hook counted. Window 0 is visible before the
+/// gateway connects, so this waits for the hook to have stored its count (`-1` until then).
+async fn armed_at_connect(seen: &AtomicI64) -> i64 {
+    loop {
+        let armed = seen.load(Ordering::SeqCst);
+        if armed >= 0 {
+            return armed;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn server_vad_auto_reply_turn_already_has_committed_intent() {
+    bounded(async {
+        let w = open("rt_vad").await;
+        let seen = Arc::new(AtomicI64::new(-1));
+        let pool = w.rig.pg().clone();
+        let at_connect = Arc::clone(&seen);
+        w.stub().on_connect(Box::new(move || {
+            let (pool, at_connect) = (pool.clone(), Arc::clone(&at_connect));
+            async move {
+                let armed = sqlx::query_scalar!(
+                    r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state = 'dispatched'"#
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                at_connect.store(armed, Ordering::SeqCst);
+            }
+            .boxed()
+        }));
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        assert_eq!(
+            armed_at_connect(&seen).await,
+            1,
+            "the window was armed and dispatched before the upstream was connected"
+        );
+        w.stub().push_json(response_created());
+        w.stub().push_json(response_done(text_usage(10, 5)));
+        let rows = w
+            .until(run.request, "the self-started turn settled", |r| {
+                r.first().is_some_and(|row| row.settled_as("authoritative"))
+            })
+            .await;
+        assert_eq!(rows[0].part, 0);
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn budget_exhaustion_closes_upstream_before_client_error() {
+    bounded(async {
+        let one_window = window_bound(&cfg(), false, 0);
+        let budget = one_window
+            .checked_add(Money::new(one_window.amount() / Decimal::from(100)))
+            .unwrap();
+        let setup = Setup {
+            team_policy: Some(policy(Some(hard(budget)), None)),
+            ..Setup::default()
+        };
+        let w = World::open("rt_budget", setup, MODEL, Some(CAP)).await;
+        w.stub().close_delay_ms.store(300, Ordering::SeqCst);
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        w.stub().push_json(response_created());
+        w.stub().push_json(response_done(text_usage(60_000, 10)));
+        assert_eq!(run.client.next().await["type"], "response.created");
+        assert_eq!(run.client.next().await["type"], "response.done");
+        let error = run.client.next().await;
+        assert!(
+            w.stub().closed.load(Ordering::SeqCst),
+            "the upstream was closed before the client was told"
+        );
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["error"]["code"], "insufficient_quota");
+        let summary = run.finished().await.unwrap();
+        assert_eq!(summary.end, SessionEnd::NextTurnRefused);
+        let rows = w.ops(run.request).await;
+        assert_eq!(rows.len(), 1, "no window was armed after the refusal");
+        assert!(rows[0].settled_as("authoritative"));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn crash_leaves_armed_window_uncertain() {
+    bounded(async {
+        let setup = Setup {
+            team_policy: Some(policy(
+                Some(hard(Money::new(Decimal::from(1_000_000)))),
+                None,
+            )),
+            ..Setup::default()
+        };
+        let w = World::open("rt_crash", setup, MODEL, Some(CAP)).await;
+        let run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| {
+            r.len() == 1 && r[0].state == "dispatched"
+        })
+        .await;
+        w.stub().push_json(response_created());
+        run.task.abort();
+        assert!(run.task.await.unwrap_err().is_cancelled());
+        sqlx::query!(
+            "UPDATE billing_operations SET lease_until = now() - interval '1 minute'
+              WHERE request_id = $1",
+            litellm_infra_postgres::ids::to_uuid(run.request.ulid())
+        )
+        .execute(w.rig.pg())
+        .await
+        .unwrap();
+        let repo = &w.rig.stack.repo;
+        let claimed = repo
+            .claim_expired(10, false, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1, "{claimed:?}");
+        repo.expire(
+            claimed[0].id,
+            claimed[0].generation,
+            InstanceId::new(Ulid::new()),
+        )
+        .await
+        .unwrap();
+        let rows = w.ops(run.request).await;
+        assert_eq!(rows[0].state, "uncertain", "{rows:?}");
+        let reserved = sqlx::query_scalar!(
+            r#"SELECT COALESCE(sum(reserved), 0) AS "r!" FROM budget_accounts"#
+        )
+        .fetch_one(w.rig.pg())
+        .await
+        .unwrap();
+        assert!(reserved > Decimal::ZERO, "the reservation is kept");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn client_disconnect_mid_turn_settles_partial_and_cancels_upstream() {
+    bounded(async {
+        use base64::Engine;
+        let w = open("rt_partial").await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        w.stub().push_json(response_created());
+        let pcm = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 24_000]);
+        w.stub()
+            .push_json(json!({"type": "response.audio.delta", "delta": pcm}));
+        assert_eq!(run.client.next().await["type"], "response.created");
+        assert_eq!(run.client.next().await["type"], "response.audio.delta");
+        run.client.disconnect();
+        let summary = run.finished().await.unwrap();
+        assert_eq!(summary.end, SessionEnd::ClientClosed);
+        assert!(
+            w.stub().closed.load(Ordering::SeqCst),
+            "the upstream was cancelled"
+        );
+        let rows = w.ops(run.request).await;
+        assert_eq!(rows.len(), 1, "no further window is armed");
+        assert!(rows[0].settled_as("partial_evidence"), "{rows:?}");
+        let evidence = rows[0].evidence.clone().unwrap();
+        assert_eq!(evidence["partial"]["forwarded_output"], 24_000 / 2_400);
+        assert_eq!(evidence["session"]["finding"], "turn_in_flight");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn client_disconnect_idle_window_settles_zero_with_evidence() {
+    bounded(async {
+        let w = open("rt_zero").await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        let rows = w.ops(run.request).await;
+        assert!(rows[0].settled_as("proven_zero"), "{rows:?}");
+        assert_eq!(rows[0].amount, Some(Decimal::ZERO));
+        assert_eq!(
+            rows[0].evidence.clone().unwrap()["finding"],
+            "no_billing_event"
+        );
+        assert!(w.stub().closed.load(Ordering::SeqCst));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn upstream_error_selects_row_by_observed_events() {
+    bounded(async {
+        let w = open("rt_upstream_end").await;
+        let cases: [(&str, Vec<Value>, &str, &str); 3] = [
+            ("mid turn", vec![response_created()], "settled", "partial_evidence"),
+            ("nothing observed", vec![], "uncertain", "unknown"),
+            (
+                "a transcription with usage",
+                vec![json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": "i1", "transcript": "hello",
+                    "usage": {"type": "tokens", "input_tokens": 12, "output_tokens": 3, "total_tokens": 15},
+                })],
+                "settled",
+                "authoritative",
+            ),
+        ];
+        for (name, events, state, basis) in cases {
+            let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+            w.until(run.request, "window 0 armed", |r| r.len() == 1).await;
+            for event in events {
+                w.stub().push_json(event);
+            }
+            w.stub().hang_up();
+            let summary = run.finished().await;
+            assert_eq!(summary.unwrap().end, SessionEnd::UpstreamEnded, "{name}");
+            let rows = w.ops(run.request).await;
+            assert_eq!(rows[0].state, state, "{name}: {rows:?}");
+            if state == "settled" {
+                assert!(rows[0].settled_as(basis), "{name}: {rows:?}");
+            }
+        }
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_live_turn_settles_usage_metadata_at_turn_complete() {
+    bounded(async {
+        let w = open("rt_gemini").await;
+        let mut run = w.start::<GeminiLiveEndpoint>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        w.stub()
+            .push_json(json!({"serverContent": {"modelTurn": {"parts": [{"text": "hi"}]}}}));
+        w.stub().push_json(json!({
+            "serverContent": {"turnComplete": true},
+            "usageMetadata": {
+                "promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42,
+                "promptTokensDetails": [
+                    {"modality": "AUDIO", "tokenCount": 20}, {"modality": "TEXT", "tokenCount": 10}
+                ],
+                "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 12}],
+            },
+        }));
+        let rows = w
+            .until(run.request, "the turn settled", |r| {
+                r.first().is_some_and(|row| row.settled_as("authoritative"))
+            })
+            .await;
+        assert_eq!(rows.len(), 2, "the next window is armed");
+        let usage = sqlx::query!(
+            r#"SELECT detail #>> '{llm,usage,audio_in}' AS "audio_in", 
+                      detail #>> '{llm,usage,input_uncached}' AS "text_in",
+                      detail #>> '{llm,usage,audio_out}' AS "audio_out"
+                 FROM spend_events WHERE operation_id = $1"#,
+            litellm_infra_postgres::ids::to_uuid(rows[0].id.ulid())
+        )
+        .fetch_one(w.rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                usage.audio_in.as_deref(),
+                usage.text_in.as_deref(),
+                usage.audio_out.as_deref()
+            ),
+            (Some("20"), Some("10"), Some("12"))
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn xai_per_message_pricing_settles_text_message_unit() {
+    bounded(async {
+        let w = World::open("rt_xai", Setup::default(), "xai/grok-voice-3.0", Some(CAP)).await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        run.client.send(user_text("one")).await;
+        run.client.send(user_text("two")).await;
+        w.stub().push_json(response_created());
+        w.stub().push_json(response_done_without_usage());
+        let rows = w
+            .until(run.request, "the turn settled", |r| {
+                r.first().is_some_and(|row| row.settled_as("authoritative"))
+            })
+            .await;
+        let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+        let entry = doc.entry("xai/grok-voice-3.0").unwrap();
+        let mut counted = Usage::estimated();
+        counted
+            .service
+            .insert(ServiceUnit::TextMessages, Quantity::from_u64(2));
+        let expected = apply(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &counted,
+            &PricingContext {
+                at: jiff::Timestamp::now(),
+                explicit_cache: false,
+                price_version: PriceVersion {
+                    catalog: CatalogVersionId::new(Ulid::new()),
+                    overrides: OverridesRevision(0),
+                },
+            },
+        )
+        .unwrap()
+        .total;
+        assert!(expected > Money::ZERO);
+        assert_eq!(rows[0].amount, Some(expected.amount()));
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn transcription_session_window_ends_on_each_completion() {
+    bounded(async {
+        let w = World::open(
+            "rt_transcription",
+            Setup::default(),
+            TRANSCRIBE_MODEL,
+            Some(CAP),
+        )
+        .await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[("intent", "transcription")]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        for n in 0..2 {
+            w.stub().push_json(json!({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": format!("i{n}"), "transcript": "hello",
+                "usage": {"type": "duration", "seconds": 3},
+            }));
+        }
+        let rows = w
+            .until(run.request, "two windows settled, the third armed", |r| {
+                r.len() == 3
+                    && r[0].settled_as("authoritative")
+                    && r[1].settled_as("authoritative")
+                    && r[2].state == "dispatched"
+            })
+            .await;
+        assert_eq!(
+            rows.iter().map(|row| row.part).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn part_index_is_monotonic_per_session() {
+    bounded(async {
+        let w = open("rt_parts").await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        for turn in 1..=3usize {
+            w.until(run.request, "the window armed", |r| {
+                r.len() == turn && r[turn - 1].state == "dispatched"
+            })
+            .await;
+            w.stub().push_json(response_created());
+            w.stub().push_json(response_done(text_usage(5, 5)));
+            w.until(run.request, "the window settled", |r| r.len() == turn + 1)
+                .await;
+        }
+        let rows = w.ops(run.request).await;
+        assert_eq!(
+            rows.iter().map(|row| row.part).collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+/// Every entry point that reaches the session engine arms window 0 before it connects the
+/// upstream, and the gateway's cap on output stands whatever the client's `session.update` says.
+#[tokio::test]
+async fn every_entry_point_arms_before_connect_and_keeps_the_cap() {
+    bounded(async {
+        let w = open("rt_entries").await;
+        let seen = Arc::new(AtomicI64::new(-1));
+        let pool = w.rig.pg().clone();
+        let at_connect = Arc::clone(&seen);
+        w.stub().on_connect(Box::new(move || {
+            let (pool, at_connect) = (pool.clone(), Arc::clone(&at_connect));
+            async move {
+                let armed = sqlx::query_scalar!(
+                    r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state = 'dispatched'"#
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                at_connect.store(armed, Ordering::SeqCst);
+            }
+            .boxed()
+        }));
+        let lowered = json!(10);
+        let asks = [json!(null), json!("inf"), json!(1_000_000), json!(0), lowered];
+        for ask in asks {
+            seen.store(-1, Ordering::SeqCst);
+            let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+            w.until(run.request, "armed", |r| r.len() == 1).await;
+            assert_eq!(armed_at_connect(&seen).await, 1, "{ask}");
+            let opened = w.stub().opened.lock().unwrap().clone().unwrap();
+            assert_eq!(opened.cap, Some(CAP));
+            assert!(opened.query.contains(&("model".to_owned(), "realtime".to_owned())));
+            run.client
+                .send(json!({"type": "session.update", "session": {"max_response_output_tokens": ask}}))
+                .await;
+            run.client.send(user_text("x")).await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while w.stub().frames().iter().all(|f| f["type"] != "conversation.item.create") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let update = w
+                .stub()
+                .frames()
+                .into_iter()
+                .rfind(|f| f["type"] == "session.update")
+                .unwrap();
+            let sent = update["session"]["max_response_output_tokens"].as_u64().unwrap();
+            let wanted = ask.as_u64().map_or(u64::from(CAP), |a| a.min(u64::from(CAP)));
+            assert_eq!(sent, wanted, "the client asked for {ask}");
+            run.client.disconnect();
+            run.finished().await.unwrap();
+            w.stub().sent.lock().unwrap().clear();
+        }
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_client_frames_are_not_forwarded() {
+    bounded(async {
+        let w = open("rt_invalid").await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "armed", |r| r.len() == 1).await;
+        let before = w.stub().frames().len();
+        for frame in ["not json", "[1,2]", "{\"no_type\":1}", "{\"type\":7}"] {
+            run.client.send_raw(frame).await;
+            let error = run.client.next().await;
+            assert_eq!(error["error"]["code"], "invalid_event", "{frame}");
+        }
+        assert_eq!(
+            w.stub().frames().len(),
+            before,
+            "nothing reached the upstream"
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unbounded_window_is_refused_under_a_hard_budget() {
+    bounded(async {
+        let setup = Setup {
+            team_policy: Some(policy(
+                Some(hard(Money::new(Decimal::from(1_000_000)))),
+                None,
+            )),
+            ..Setup::default()
+        };
+        let w = World::open("rt_unbounded", setup, MODEL, None).await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        let error = run.client.next().await;
+        assert_eq!(error["error"]["code"], "cost_unbounded");
+        let ended = run.finished().await;
+        assert!(ended.is_err());
+        assert_eq!(
+            w.stub().connects.load(Ordering::SeqCst),
+            0,
+            "nothing was connected"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn connect_failure_settles_the_armed_window_as_not_invoked() {
+    bounded(async {
+        let w = open("rt_connect_fail").await;
+        w.stub().refuse.store(true, Ordering::SeqCst);
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        let error = run.client.next().await;
+        assert_eq!(error["type"], "error");
+        let text = error["error"]["message"].as_str().unwrap();
+        assert!(!text.contains("127.0.0.1"), "no internal detail reaches the client: {text}");
+        assert!(run.finished().await.is_err());
+        let all = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_operations WHERE settlement_basis = 'proven_zero'"#
+        )
+        .fetch_one(w.rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(all, 1, "the armed window settled as not invoked");
+        w.close().await;
+    })
+    .await;
+}
+
+/// The client-facing end of a window is the table row, not the endpoint: both endpoints answer
+/// the same classification of an unparseable event.
+#[test]
+fn endpoints_classify_a_binary_upstream_event_as_other() {
+    let event = litellm_ports::session::UpstreamEvent::Binary(bytes::Bytes::from_static(b"\x00"));
+    assert_eq!(
+        RealtimeEndpoint::classify_upstream(&event),
+        vec![litellm_app::session::UpstreamEventKind::Other]
+    );
+    assert_eq!(
+        GeminiLiveEndpoint::classify_upstream(&event),
+        vec![litellm_app::session::UpstreamEventKind::Other]
+    );
+}
+
+struct AutoReplyEndpoint;
+
+impl SessionEndpoint for AutoReplyEndpoint {
+    const FAMILY: EndpointFamily = RealtimeEndpoint::FAMILY;
+
+    fn model(query: &[(String, String)]) -> Option<&str> {
+        RealtimeEndpoint::model(query)
+    }
+
+    fn session_overrides(d: &DeploymentRow, query: &[(String, String)]) -> SessionOverrides {
+        SessionOverrides {
+            can_disable_auto_reply: true,
+            ..RealtimeEndpoint::session_overrides(d, query)
+        }
+    }
+
+    fn session_setup(o: &SessionOverrides) -> Option<Bytes> {
+        RealtimeEndpoint::session_setup(o)
+    }
+
+    fn classify_client(frame: &[u8]) -> ClientFrameKind {
+        RealtimeEndpoint::classify_client(frame)
+    }
+
+    fn rewrite_client(frame: Bytes, kind: ClientFrameKind, o: &SessionOverrides) -> Bytes {
+        RealtimeEndpoint::rewrite_client(frame, kind, o)
+    }
+
+    fn classify_upstream(e: &UpstreamEvent) -> Vec<UpstreamEventKind> {
+        RealtimeEndpoint::classify_upstream(e)
+    }
+
+    fn create_response() -> Bytes {
+        RealtimeEndpoint::create_response()
+    }
+
+    fn error_frame(code: &str, message: &str) -> Bytes {
+        RealtimeEndpoint::error_frame(code, message)
+    }
+}
+
+struct ScriptedCheck {
+    inspects: bool,
+    allow: bool,
+    seen: Mutex<Vec<String>>,
+}
+
+impl ScriptedCheck {
+    fn new(inspects: bool, allow: bool) -> Arc<ScriptedCheck> {
+        Arc::new(ScriptedCheck {
+            inspects,
+            allow,
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl TranscriptionCheck for ScriptedCheck {
+    fn inspects<'a>(&'a self, _: &'a TranscriptionCx<'a>) -> BoxFuture<'a, bool> {
+        Box::pin(std::future::ready(self.inspects))
+    }
+
+    fn allow<'a>(&'a self, _: &'a TranscriptionCx<'a>, transcript: &'a str) -> BoxFuture<'a, bool> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(transcript.to_owned());
+        Box::pin(std::future::ready(self.allow))
+    }
+}
+
+fn committed() -> Value {
+    json!({"type": "input_audio_buffer.committed", "item_id": "item_1"})
+}
+
+fn transcribed(transcript: Option<&str>) -> Value {
+    let mut event = json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item_1",
+        "content_index": 0,
+    });
+    if let Some(text) = transcript {
+        event["transcript"] = json!(text);
+    }
+    event
+}
+
+fn response_creates(stub: &StubRealtimeProvider) -> usize {
+    stub.frames()
+        .iter()
+        .filter(|frame| frame["type"] == "response.create")
+        .count()
+}
+
+async fn settle_events() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+#[tokio::test]
+async fn a_response_waits_for_the_transcription_and_starts_when_the_check_allows_it() {
+    bounded(async {
+        let w = open("rt_transcript_allow").await;
+        let check = ScriptedCheck::new(true, true);
+        let mut run = w.start_with::<AutoReplyEndpoint>(check.clone(), cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        w.stub().push_json(committed());
+        settle_events().await;
+        assert_eq!(
+            response_creates(w.stub()),
+            0,
+            "no response before the transcription"
+        );
+        w.stub().push_json(transcribed(Some("hello there")));
+        for _ in 0..200 {
+            if response_creates(w.stub()) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(response_creates(w.stub()), 1);
+        assert_eq!(
+            *check.seen.lock().unwrap_or_else(PoisonError::into_inner),
+            ["hello there"]
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_or_missing_transcription_never_starts_a_response() {
+    bounded(async {
+        for (name, transcript, allow) in [
+            ("rt_transcript_refused", Some("bad words"), false),
+            ("rt_transcript_missing", None, true),
+        ] {
+            let w = open(name).await;
+            let mut run =
+                w.start_with::<AutoReplyEndpoint>(ScriptedCheck::new(true, allow), cfg(), &[]);
+            w.until(run.request, "window 0 armed", |r| r.len() == 1)
+                .await;
+            w.stub().push_json(committed());
+            w.stub().push_json(transcribed(transcript));
+            let mut codes = Vec::new();
+            for _ in 0..2 {
+                let event = run.client.next().await;
+                codes.push(event["error"]["code"].as_str().map(str::to_owned));
+            }
+            assert!(
+                codes.contains(&Some("content_policy_violation".to_owned())),
+                "{name}: {codes:?}"
+            );
+            settle_events().await;
+            assert_eq!(response_creates(w.stub()), 0, "{name}");
+            run.client.disconnect();
+            run.finished().await.unwrap();
+            w.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn without_an_inspecting_check_the_response_starts_at_the_commit() {
+    bounded(async {
+        let w = open("rt_transcript_none").await;
+        let mut run =
+            w.start_with::<AutoReplyEndpoint>(ScriptedCheck::new(false, false), cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        w.stub().push_json(committed());
+        for _ in 0..200 {
+            if response_creates(w.stub()) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(response_creates(w.stub()), 1);
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+/// The settlement of window 0 of a session in which one turn of 100 text tokens in and 20 out is
+/// answered, and the bound the window was armed at.
+async fn first_window(w: &World, run: &mut super::Running) -> (Decimal, Decimal) {
+    w.stub().push_json(response_created());
+    w.stub().push_json(response_done(text_usage(100, 20)));
+    let rows = w
+        .until(run.request, "window 0 settled", |r| {
+            !r.is_empty() && r[0].settled_as("authoritative")
+        })
+        .await;
+    let bound = sqlx::query_scalar!(
+        "SELECT upper_bound FROM billing_operations WHERE request_id = $1 AND part_index = 0",
+        litellm_infra_postgres::ids::to_uuid(run.request.ulid())
+    )
+    .fetch_one(w.rig.pg())
+    .await
+    .unwrap();
+    run.client.disconnect();
+    run.finished().await.unwrap();
+    (rows[0].amount.unwrap(), bound)
+}
+
+#[tokio::test]
+async fn a_session_prices_under_the_margin_in_force_when_it_connected() {
+    bounded(async {
+        let w = open("rt_margin_anchor").await;
+        // This session connects before any margin exists.
+        let mut early = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(early.request, "window 0 armed", |r| {
+            r.len() == 1 && r[0].state == "dispatched"
+        })
+        .await;
+        w.rig
+            .publish_price_content(price_content(
+                Some((
+                    super::stub::STUB_REALTIME,
+                    "1",
+                    (jiff::Timestamp::now(), None),
+                )),
+                None,
+            ))
+            .await;
+        let (plain, plain_bound) = first_window(&w, &mut early).await;
+        assert!(plain > Decimal::ZERO);
+        assert!(plain <= plain_bound);
+
+        // This one connects under the margin: its bound and its settlement carry it.
+        let mut late = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(late.request, "window 0 armed", |r| {
+            r.len() == 1 && r[0].state == "dispatched"
+        })
+        .await;
+        let (marked, marked_bound) = first_window(&w, &mut late).await;
+        assert_eq!(
+            marked,
+            plain * Decimal::TWO,
+            "the first session settled without the margin that started after it connected"
+        );
+        assert_eq!(marked_bound, plain_bound * Decimal::TWO);
+        assert!(marked <= marked_bound);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_window_on_a_covered_deployment_is_admitted_metered_only() {
+    bounded(async {
+        let mut w = open("rt_covered").await;
+        crate::app::inference::subscription_coverage::cover(&w.rig, w.deployment).await;
+        w.rig.publish().await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| {
+            r.len() == 1 && r[0].state == "dispatched"
+        })
+        .await;
+        let policy = sqlx::query_scalar!(
+            r#"SELECT charge_policy FROM billing_operations
+               WHERE request_id = $1 AND state = 'dispatched' LIMIT 1"#,
+            litellm_infra_postgres::ids::to_uuid(run.request.ulid())
+        )
+        .fetch_one(w.rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(policy, "metered_only");
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+/// The cost of `seconds` of input audio on `model`'s real catalog row.
+fn seconds_cost(model: &str, seconds: u64) -> Money {
+    let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+    let entry = doc.entry(model).unwrap();
+    let mut usage = Usage::estimated();
+    usage
+        .service
+        .insert(ServiceUnit::AudioInSeconds, Quantity::from_u64(seconds));
+    apply(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        &usage,
+        &PricingContext {
+            at: jiff::Timestamp::now(),
+            explicit_cache: false,
+            price_version: PriceVersion {
+                catalog: CatalogVersionId::new(Ulid::new()),
+                overrides: OverridesRevision(0),
+            },
+        },
+    )
+    .unwrap()
+    .total
+}
+
+/// The reserved upper bound of window `part` of `request`.
+async fn upper_bound(w: &World, request: litellm_domain::ids::RequestId, part: i64) -> Decimal {
+    sqlx::query_scalar!(
+        "SELECT upper_bound FROM billing_operations WHERE request_id = $1 AND part_index = $2",
+        litellm_infra_postgres::ids::to_uuid(request.ulid()),
+        part
+    )
+    .fetch_one(w.rig.pg())
+    .await
+    .unwrap()
+}
+
+fn deployment_row(provider: &str) -> DeploymentRow {
+    DeploymentRow {
+        id: DeploymentId::new(Ulid::new()),
+        model_group_id: ModelGroupId::new(Ulid::new()),
+        owner_org: None,
+        provider: provider.to_owned(),
+        endpoint: Endpoint::Url {
+            base_url: url::Url::parse("http://127.0.0.1:1/").unwrap(),
+        },
+        upstream_model: "stt-rt-v5".to_owned(),
+        protocol: None,
+        weight: 1,
+        region: None,
+        tags: Vec::new(),
+        params: DeploymentParams::default(),
+        credential_id: None,
+        enabled: true,
+        version: 1,
+        rpm: None,
+        tpm: None,
+        ptu_count: None,
+        cost_per_ptu_per_hour: None,
+        subscription_account: None,
+
+        lar1_type: None,
+    }
+}
+
+/// `d` as a deployment of the `soniox` provider.
+fn as_soniox(d: &DeploymentRow) -> DeploymentRow {
+    DeploymentRow {
+        provider: "soniox".to_owned(),
+        ..d.clone()
+    }
+}
+
+/// The realtime wire on a deployment the session engine reads as a `soniox` one: the overrides
+/// are the realtime endpoint's for a Soniox row, the upstream is the stub.
+struct SonioxWire;
+
+impl SessionEndpoint for SonioxWire {
+    const FAMILY: EndpointFamily = RealtimeEndpoint::FAMILY;
+    const SERVES_TRANSCRIPTION: bool = RealtimeEndpoint::SERVES_TRANSCRIPTION;
+
+    fn model(query: &[(String, String)]) -> Option<&str> {
+        RealtimeEndpoint::model(query)
+    }
+
+    fn session_overrides(d: &DeploymentRow, query: &[(String, String)]) -> SessionOverrides {
+        RealtimeEndpoint::session_overrides(&as_soniox(d), query)
+    }
+
+    fn session_setup(o: &SessionOverrides) -> Option<Bytes> {
+        RealtimeEndpoint::session_setup(o)
+    }
+
+    fn classify_client(frame: &[u8]) -> ClientFrameKind {
+        RealtimeEndpoint::classify_client(frame)
+    }
+
+    fn rewrite_client(frame: Bytes, kind: ClientFrameKind, o: &SessionOverrides) -> Bytes {
+        RealtimeEndpoint::rewrite_client(frame, kind, o)
+    }
+
+    fn classify_upstream(e: &UpstreamEvent) -> Vec<UpstreamEventKind> {
+        RealtimeEndpoint::classify_upstream(e)
+    }
+
+    fn create_response() -> Bytes {
+        RealtimeEndpoint::create_response()
+    }
+
+    fn error_frame(code: &str, message: &str) -> Bytes {
+        RealtimeEndpoint::error_frame(code, message)
+    }
+}
+
+/// The Gemini Live wire on a deployment read as a `soniox` one.
+struct SonioxOnGeminiWire;
+
+impl SessionEndpoint for SonioxOnGeminiWire {
+    const FAMILY: EndpointFamily = GeminiLiveEndpoint::FAMILY;
+
+    fn model(query: &[(String, String)]) -> Option<&str> {
+        GeminiLiveEndpoint::model(query)
+    }
+
+    fn session_overrides(d: &DeploymentRow, query: &[(String, String)]) -> SessionOverrides {
+        GeminiLiveEndpoint::session_overrides(&as_soniox(d), query)
+    }
+
+    fn session_setup(o: &SessionOverrides) -> Option<Bytes> {
+        GeminiLiveEndpoint::session_setup(o)
+    }
+
+    fn classify_client(frame: &[u8]) -> ClientFrameKind {
+        GeminiLiveEndpoint::classify_client(frame)
+    }
+
+    fn rewrite_client(frame: Bytes, kind: ClientFrameKind, o: &SessionOverrides) -> Bytes {
+        GeminiLiveEndpoint::rewrite_client(frame, kind, o)
+    }
+
+    fn classify_upstream(e: &UpstreamEvent) -> Vec<UpstreamEventKind> {
+        GeminiLiveEndpoint::classify_upstream(e)
+    }
+
+    fn create_response() -> Bytes {
+        GeminiLiveEndpoint::create_response()
+    }
+
+    fn error_frame(code: &str, message: &str) -> Bytes {
+        GeminiLiveEndpoint::error_frame(code, message)
+    }
+}
+
+#[test]
+fn soniox_session_shape_is_transcription_only_whatever_the_query_says() {
+    let soniox = deployment_row("soniox");
+    for query in [
+        vec![],
+        vec![("intent".to_owned(), "conversation".to_owned())],
+        vec![("intent".to_owned(), "transcription".to_owned())],
+        vec![("intent".to_owned(), String::new())],
+    ] {
+        assert!(
+            RealtimeEndpoint::session_overrides(&soniox, &query).transcription_only,
+            "{query:?}"
+        );
+        assert!(
+            GeminiLiveEndpoint::session_overrides(&soniox, &query).transcription_only,
+            "{query:?}"
+        );
+    }
+    let openai = deployment_row("openai");
+    assert!(!RealtimeEndpoint::session_overrides(&openai, &[]).transcription_only);
+    assert!(
+        RealtimeEndpoint::session_overrides(
+            &openai,
+            &[("intent".to_owned(), "transcription".to_owned())]
+        )
+        .transcription_only
+    );
+    assert!(!GeminiLiveEndpoint::session_overrides(&openai, &[]).transcription_only);
+}
+
+#[test]
+fn meta_muse_session_shape_is_transcription_only_whatever_the_query_says() {
+    let meta = deployment_row("meta_llama");
+    for query in [
+        vec![],
+        vec![("intent".to_owned(), "conversation".to_owned())],
+        vec![("intent".to_owned(), "transcription".to_owned())],
+    ] {
+        assert!(
+            RealtimeEndpoint::session_overrides(&meta, &query).transcription_only,
+            "{query:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unpriced_transcription_session_is_refused_without_a_hard_budget() {
+    bounded(async {
+        let w = open("rt_transcription_unpriced").await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[("intent", "transcription")]);
+        let error = run.client.next().await;
+        assert_eq!(error["error"]["code"], "cost_unbounded");
+        assert!(run.finished().await.is_err());
+        assert_eq!(
+            w.stub().connects.load(Ordering::SeqCst),
+            0,
+            "nothing was connected"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn soniox_session_bound_is_window_seconds_at_the_price_per_second() {
+    bounded(async {
+        let w = World::open("rt_soniox_shape", Setup::default(), SONIOX_MODEL, Some(CAP)).await;
+        let mut run = w.start::<SonioxWire>(cfg(), &[("intent", "conversation")]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        let seconds = window_seconds(cfg().limits.max_turn_window);
+        let expected = seconds_cost(SONIOX_MODEL, seconds);
+        assert!(expected > Money::ZERO);
+        assert_eq!(upper_bound(&w, run.request, 0).await, expected.amount());
+        w.stub().push_json(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "i0", "transcript": "hello",
+            "usage": {"type": "duration", "seconds": 2},
+        }));
+        let rows = w
+            .until(run.request, "the completion ended window 0", |r| {
+                r.len() == 2 && r[0].settled_as("authoritative") && r[1].state == "dispatched"
+            })
+            .await;
+        assert_eq!(rows[0].amount, Some(seconds_cost(SONIOX_MODEL, 2).amount()));
+        assert!(
+            w.stub()
+                .frames()
+                .iter()
+                .all(|frame| frame["type"] != "session.update"),
+            "a transcription-only session gets no conversation setup"
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn transcription_only_provider_is_refused_on_a_wire_without_transcription_events() {
+    bounded(async {
+        let w = World::open(
+            "rt_soniox_gemini",
+            Setup::default(),
+            SONIOX_MODEL,
+            Some(CAP),
+        )
+        .await;
+        let mut run = w.start::<SonioxOnGeminiWire>(cfg(), &[]);
+        let ended = run.finished().await;
+        assert!(
+            matches!(ended, Err(AppError::InvalidRequest { .. })),
+            "{ended:?}"
+        );
+        assert_eq!(w.stub().connects.load(Ordering::SeqCst), 0);
+        assert!(w.ops(run.request).await.is_empty(), "nothing was admitted");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn client_disconnect_settles_transcription_window_on_wall_clock_seconds() {
+    bounded(async {
+        let w = World::open("rt_wall_clock", Setup::default(), SONIOX_MODEL, Some(CAP)).await;
+        let started = tokio::time::Instant::now();
+        let mut run = w.start::<SonioxWire>(cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        run.client.send(super::audio(1)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !w
+            .stub()
+            .frames()
+            .iter()
+            .any(|frame| frame["type"] == "input_audio_buffer.append")
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the audio went upstream"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        let open_seconds = window_seconds(started.elapsed());
+        let rows = w.ops(run.request).await;
+        assert!(rows[0].settled_as("contract_estimated"), "{rows:?}");
+        assert_eq!(
+            rows[0].evidence.clone().unwrap()["finding"],
+            "wall_clock_seconds"
+        );
+        let amount = rows[0].amount.unwrap();
+        assert!(
+            (1..=open_seconds).any(|k| seconds_cost(SONIOX_MODEL, k).amount() == amount),
+            "{amount} is a whole number of the {open_seconds} seconds the window was open"
+        );
+        assert!(amount <= upper_bound(&w, run.request, 0).await);
+        assert!(w.stub().closed.load(Ordering::SeqCst));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn uncapped_conversation_window_is_refused_without_a_hard_budget() {
+    bounded(async {
+        let w = World::open("rt_uncapped_no_budget", Setup::default(), MODEL, None).await;
+        let mut run = w.start::<RealtimeEndpoint>(cfg(), &[]);
+        let error = run.client.next().await;
+        assert_eq!(error["error"]["code"], "cost_unbounded");
+        assert!(run.finished().await.is_err());
+        assert_eq!(
+            w.stub().connects.load(Ordering::SeqCst),
+            0,
+            "nothing was connected"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[test]
+fn conversation_window_without_usage_is_estimated_on_audio_tokens_not_seconds() {
+    let conversation = TurnObservation {
+        audio_in_seconds: 2,
+        audio_in_tokens: 40,
+        ..TurnObservation::default()
+    };
+    let metered = RealtimeEndpoint::turn_meter(&conversation);
+    assert_eq!(metered.usage.audio_in, 40);
+    assert!(
+        !metered
+            .usage
+            .service
+            .contains_key(&ServiceUnit::AudioInSeconds)
+    );
+    let by_the_second = TurnObservation {
+        bills_audio_seconds: true,
+        ..conversation
+    };
+    let metered = RealtimeEndpoint::turn_meter(&by_the_second);
+    assert_eq!(metered.usage.audio_in, 0);
+    assert_eq!(
+        metered
+            .usage
+            .service
+            .get(&ServiceUnit::AudioInSeconds)
+            .map(|seconds| seconds.value()),
+        Some(Decimal::from(2))
+    );
+}
+
+#[tokio::test]
+async fn expired_conversation_window_without_usage_settles_priced_on_audio_tokens() {
+    bounded(async {
+        let w = open("rt_window_audio_tokens").await;
+        let mut config = cfg();
+        config.limits.max_turn_window = Duration::from_millis(300);
+        let mut run = w.start::<RealtimeEndpoint>(config, &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        run.client.send(super::audio(1)).await;
+        let rows = w
+            .until(run.request, "window 0 expired and settled", |r| {
+                r.len() >= 2 && r[0].state == "settled"
+            })
+            .await;
+        assert!(rows[0].settled_as("contract_estimated"), "{rows:?}");
+        let seconds = 48_000_u64.div_ceil(config.audio_bytes_per_second);
+        let mut estimated = Usage::estimated();
+        estimated.audio_in = seconds * config.audio_tokens_per_second;
+        let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+        let entry = doc.entry(MODEL).unwrap();
+        let expected = apply(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &estimated,
+            &PricingContext {
+                at: jiff::Timestamp::now(),
+                explicit_cache: false,
+                price_version: PriceVersion {
+                    catalog: CatalogVersionId::new(Ulid::new()),
+                    overrides: OverridesRevision(0),
+                },
+            },
+        )
+        .unwrap();
+        assert!(
+            expected.price_missing.is_empty(),
+            "the estimate is fully priced"
+        );
+        assert!(expected.total > Money::ZERO);
+        assert_eq!(rows[0].amount, Some(expected.total.amount()));
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+/// A provider that sends audio of its own before a text turn (Nova Sonic's trigger audio)
+/// declares it: every window's bound reserves it, and a window whose client started a response
+/// before sending any audio, and that expired without usage, settles it as input audio.
+#[tokio::test]
+async fn provider_injected_audio_is_reserved_and_settled_for_a_text_turn_without_usage() {
+    bounded(async {
+        const INJECTED: u64 = 4;
+        let w = open("rt_injected_audio").await;
+        w.stub()
+            .injected_audio_seconds
+            .store(INJECTED, Ordering::SeqCst);
+        let mut config = cfg();
+        config.limits.max_turn_window = Duration::from_secs(1);
+        let mut run = w.start::<RealtimeEndpoint>(config, &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        let reserved = upper_bound(&w, run.request, 0).await;
+        assert_eq!(reserved, window_bound(&config, false, INJECTED).amount());
+        assert!(reserved > window_bound(&config, false, 0).amount());
+        run.client.send(user_text("hi")).await;
+        run.client.send(json!({"type": "response.create"})).await;
+        let rows = w
+            .until(run.request, "window 0 expired and settled", |r| {
+                r.len() >= 2 && r[0].state == "settled"
+            })
+            .await;
+        assert!(rows[0].settled_as("contract_estimated"), "{rows:?}");
+        let mut estimated = Usage::estimated();
+        estimated.audio_in = INJECTED * config.audio_tokens_per_second;
+        let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+        let entry = doc.entry(MODEL).unwrap();
+        let expected = apply(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &estimated,
+            &PricingContext {
+                at: jiff::Timestamp::now(),
+                explicit_cache: false,
+                price_version: PriceVersion {
+                    catalog: CatalogVersionId::new(Ulid::new()),
+                    overrides: OverridesRevision(0),
+                },
+            },
+        )
+        .unwrap();
+        assert!(expected.total > Money::ZERO);
+        assert_eq!(rows[0].amount, Some(expected.total.amount()));
+        assert_eq!(
+            upper_bound(&w, run.request, 1).await,
+            reserved,
+            "the next window reserves the injected audio again"
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}

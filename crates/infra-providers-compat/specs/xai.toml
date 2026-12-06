@@ -1,0 +1,125 @@
+# xAI (design §7.3.8 row 11, cost-bound matrix rows "xai · chat" and "xai · resp",
+# evidence X1 = https://docs.x.ai/openapi.json, X2 = https://docs.x.ai/docs/api-reference,
+# X3 = https://docs.x.ai/developers/pricing, checked 2026-11-02).
+schema_version = 1
+id = "xai"
+display_name = "xAI"
+family = "compat_quirks"
+quirks = "xai"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.x.ai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+responses = "/responses"
+models = "/models"
+image_generations = "/images/generations"
+audio_transcriptions = "/stt"
+files = "/files"
+videos = "/videos"
+batches = "/batches"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[protocols.responses]
+stream = true
+
+[params.chat]
+output_cap = "max_completion_tokens"
+supported = [
+  "max_completion_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools",
+  "tool_choice", "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs",
+  "logit_bias", "presence_penalty", "frequency_penalty", "reasoning_effort",
+]
+renames = { max_tokens = "max_completion_tokens" }
+
+[[params.chat.model_rules]]
+match = "*grok-3-mini*"
+remove = ["stop"]
+
+[[params.chat.model_rules]]
+match = "*grok-4*"
+remove = ["stop", "frequency_penalty"]
+
+[[params.chat.model_rules]]
+match = "*grok-code-fast*"
+remove = ["stop", "frequency_penalty"]
+
+[params.responses]
+output_cap = "max_output_tokens"
+supported = [
+  "max_output_tokens", "instructions", "previous_response_id", "tools", "tool_choice",
+  "parallel_tool_calls", "temperature", "top_p", "stream", "store", "reasoning", "text", "include",
+  "user",
+]
+
+[usage]
+source = "upstream"
+mapping = "xai"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# X1 lists only 400 and 422 for both endpoints.
+[settlement]
+proven_zero = [400, 422]
+
+# Matrix: both caps apply to visible output only, not to reasoning or function-call tokens
+# [X1][X2]; server-side tools are called as often as the model decides [X3].
+[cost_bound]
+input = "context_window"
+output_cap_enforced = true
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+# X4 = https://docs.x.ai/openapi.json, X5 = https://docs.x.ai/developers/model-capabilities/audio/speech-to-text
+# (checked 2026-11-11, doc, not recorded): image generation answers `data[].url` or `b64_json` with no
+# usage on the synchronous path, speech to text is a multipart `file` upload to `/stt` whose response
+# carries `duration`.
+[services.images_generate]
+units = "count"
+
+[services.audio_transcription]
+units = "seconds"
+
+# X6 = https://docs.x.ai/developers/advanced-api-usage/batch-api, X7 = https://docs.x.ai/developers/model-capabilities/video/generation
+# and X8 = https://docs.x.ai/developers/files/managing-files (checked 2026-11-12, doc, not recorded). A batch is
+# created from an uploaded JSONL `input_file_id`, reports `state` counters instead of a status (the translator
+# synthesizes in_progress, completed and cancelled from them), is cancelled at `/batches/{id}:cancel` and lists
+# its results in pages. A video is created at `/videos/generations`, polled at `/videos/{request_id}` and ends in
+# done or failed (expired is mapped too, X7 does not say whether a failed or expired job is billed, so only a
+# done job carries seconds). The clip is a temporary `video.url` the client downloads itself. Files are
+# uploaded as `file` and `purpose`, retrieved, downloaded and deleted by id.
+[services.files]
+units = "count"
+
+[services.video_create]
+units = "seconds"
+native = "xai_video"
+status_map = { done = "completed", failed = "failed", expired = "expired" }
+
+[services.batches]
+units = "count"
+native = "xai_batches"
+status_map = { completed = "completed", cancelled = "cancelled" }
+
+[capabilities]
+tools = true
+reasoning = true
+
+[model_listing]
+kind = "openai_models"

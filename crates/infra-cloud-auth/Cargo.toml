@@ -1,0 +1,38 @@
+[package]
+name = "litellm-infra-cloud-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-config.workspace = true
+aws-sigv4.workspace = true
+aws-credential-types.workspace = true
+gcp_auth.workspace = true
+azure_core.workspace = true
+azure_identity.workspace = true
+http.workspace = true
+bytes.workspace = true
+jiff.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+thiserror.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+moka.workspace = true
+sha2 = { workspace = true, features = ["oid"] }
+litellm-util.workspace = true
+litellm-infra-http.workspace = true
+base64.workspace = true
+p256.workspace = true
+rsa.workspace = true
+litellm-ports.workspace = true
+serde.workspace = true
+url.workspace = true
+uuid.workspace = true
+rand.workspace = true
+futures-util.workspace = true

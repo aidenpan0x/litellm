@@ -1,0 +1,182 @@
+[package]
+name = "litellm-test-suite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+autotests = false
+
+[lib]
+path = "src/lib.rs"
+
+[[test]]
+name = "test_suite"
+path = "suite/main.rs"
+harness = true
+
+# The G3 hot-account measurement driver (plan D2; adr_007 §5).
+[[bin]]
+name = "bench_hot_account"
+path = "bin/bench_hot_account.rs"
+
+# The G3 outbox ingress injector (plan E-T31-3; adr_007 §4).
+[[bin]]
+name = "bench_outbox"
+path = "bin/bench_outbox.rs"
+
+# The G6 outbox sequencer driver (plan D31; adr_007 G6).
+[[bin]]
+name = "bench_sequencer"
+path = "bin/bench_sequencer.rs"
+
+# The adr_007 §4 tenant dataset seeder (plan Task 14).
+[[bin]]
+name = "bench_seed"
+path = "bin/bench_seed.rs"
+
+# The billing crash-point driver (plan D10).
+# The adr_007 SQL checks (G9 backlog).
+[[bin]]
+name = "bench_sql_checks"
+path = "bin/bench_sql_checks.rs"
+
+[[bin]]
+name = "billing_probe"
+path = "bin/billing_probe.rs"
+
+# The disaster-recovery drill probe (design 13.1: RTO timeline and ledger check).
+[[bin]]
+name = "drill_probe"
+path = "bin/drill_probe.rs"
+
+[[bin]]
+name = "stdio_mcp_fixture"
+path = "bin/stdio_mcp_fixture.rs"
+
+[[bin]]
+name = "fake_harness_cli"
+path = "bin/fake_harness_cli.rs"
+
+[dependencies]
+zeroize.workspace = true
+litellm-sandbox-runner.workspace = true
+litellm-infra-sandbox-client.workspace = true
+rsa.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+hmac.workspace = true
+xtask.workspace = true
+ulid.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+redis.workspace = true
+url.workspace = true
+serial_test.workspace = true
+sqlx.workspace = true
+litellm-infra-postgres.workspace = true
+litellm-infra-catalog.workspace = true
+litellm-ports.workspace = true
+litellm-app.workspace = true
+litellm-infra-http.workspace = true
+humantime.workspace = true
+litellm-infra-providers-core.workspace = true
+litellm-infra-providers-anthropic.workspace = true
+litellm-infra-providers-compat.workspace = true
+litellm-infra-providers-google.workspace = true
+litellm-infra-providers-native.workspace = true
+litellm-infra-providers-media.workspace = true
+tonic = { workspace = true, features = ["server"] }
+litellm-infra-providers-agents.workspace = true
+litellm-infra-providers-vector.workspace = true
+litellm-infra-providers-aws.workspace = true
+litellm-infra-providers-openai.workspace = true
+litellm-infra-providers-azure-ai.workspace = true
+phf.workspace = true
+litellm-infra-cloud-auth.workspace = true
+litellm-infra-secrets.workspace = true
+litellm-infra-telemetry.workspace = true
+litellm-infra-tokenizer.workspace = true
+litellm-infra-redis.workspace = true
+litellm-infra-cache-memory.workspace = true
+litellm-infra-cache-semantic.workspace = true
+litellm-infra-cache-object.workspace = true
+litellm-api-http.workspace = true
+tower.workspace = true
+tracing.workspace = true
+axum.workspace = true
+tokio-tungstenite.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+toml.workspace = true
+tracing-subscriber.workspace = true
+litellm-domain.workspace = true
+serde.workspace = true
+rust_decimal.workspace = true
+jiff.workspace = true
+sha2.workspace = true
+flate2.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+rand.workspace = true
+litellm-util.workspace = true
+litellm-protocol.workspace = true
+uuid.workspace = true
+litellm-infra-license.workspace = true
+litellm-infra-integrations-core.workspace = true
+litellm-infra-integrations-sinks.workspace = true
+litellm-infra-integrations-tracing.workspace = true
+litellm-infra-integrations-finops.workspace = true
+litellm-infra-alerting.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+parquet.workspace = true
+arrow-array.workspace = true
+litellm-infra-guardrails-core.workspace = true
+litellm-infra-guardrails-local.workspace = true
+litellm-infra-guardrails-saas.workspace = true
+litellm-infra-guardrails-cloud.workspace = true
+litellm-infra-identity.workspace = true
+litellm-infra-mcp.workspace = true
+litellm-infra-documents.workspace = true
+litellm-infra-prompt-sources.workspace = true
+litellm-infra-a2a.workspace = true
+rmcp.workspace = true
+argon2.workspace = true
+litellm-license-signer.workspace = true
+litellm-client.workspace = true
+litellm-cli.workspace = true
+ed25519-dalek.workspace = true
+base64.workspace = true
+crc32c.workspace = true
+aes-gcm.workspace = true
+hex.workspace = true
+http.workspace = true
+ipnet.workspace = true
+
+[dev-dependencies]
+bergshamra-dsig.workspace = true
+bergshamra-keys.workspace = true
+uppsala.workspace = true
+flate2.workspace = true
+aes-gcm.workspace = true
+rstest.workspace = true
+proptest.workspace = true
+tokio-util.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+aws-smithy-eventstream.workspace = true
+aws-smithy-types.workspace = true
+rsa.workspace = true
+p256.workspace = true
+p384.workspace = true
+p521.workspace = true
+hyper = { workspace = true, features = ["client", "http2"] }
+hyper-util.workspace = true
+http-body-util.workspace = true
+opentelemetry-proto.workspace = true
+prost.workspace = true
+serde_yaml.workspace = true
+
+[lints]
+workspace = true
