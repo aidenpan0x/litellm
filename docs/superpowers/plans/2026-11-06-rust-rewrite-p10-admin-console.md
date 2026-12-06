@@ -1372,7 +1372,7 @@
 | `chat/credentials` | `list_connections`、`start_device_flow`、`poll_states`、`disconnect` | 自己 | 无 | P5 |
 | `connect` | `pick_server`、`per_server_oauth_or_byok`、`client_config` | 自己 | 无 | P7 |
 | `model_hub`、`model_hub_table` | `public_catalog_cards`、`table_view`、`works_without_login_when_enabled` | 无 | 无 | P9 |
-| `moyai` | `flag_gated_connect_code`（OD-14，默认只显示未启用） | 无 | 无 | A.4 |
+| `moyai` | `not_applicable_notice`（OD-14；[用户裁定 2026-12-06：ruling 96] 静态不适用提示，不调用 API，原 `flag_gated_connect_code`） | 无 | 无 | A.4 |
 | `change-password` | `change_password` | 已登录 | 无 | P6 |
 
 - [ ] **Step 1: 写失败测试**（含公共约定的三态与功能键用例，另有）：`pages_top::onboarding_uses_the_p6_routes_not_a_second_set`（OD-10）、`pages_top::chat_never_uses_the_session_cookie_for_inference`、`pages_top::playground_key_is_never_written_to_browser_storage`。
@@ -1514,7 +1514,7 @@
 | `workflows` | `runs_list_detail_events_messages` | 无 | P9 |
 | `search-tools` | `crud`、`providers_list`、`connection_test` | 无 | P9 |
 | `model-hub-table` | `visibility_toggles_for_groups_agents_servers`、`useful_links_and_intro`、`claude_code_plugin_toggle` | 无 | P9 |
-| `telemetry` | `flag_gated_switch_and_report_preview`（OD-14） | 无 | A.4 |
+| `telemetry` | `not_applicable_notice`（OD-14；[用户裁定 2026-12-06：ruling 96] 静态不适用提示，不调用 API，原 `flag_gated_switch_and_report_preview`） | 无 | A.4 |
 | `ui-theme` | `theme_color_logo_favicon` | `ui_customization` | 无 |
 | `playground` | `chat_compare_agent_builder_compliance_systemone`、`endpoint_matrix_chat_responses_messages_images_audio_embeddings_realtime`、`attach_mcp_vector_guardrail_policy` | 无 | P4、P8、P9 |
 
@@ -1757,6 +1757,17 @@
 | §8.26.5（裁定 67） | end_user 与 customer 的 key 拆分：`GET /admin/v1/analytics/keys?end_user_id=`（含 `model_group_id`、`search`），金额与用量取自 `spend_events`，可见范围复用 `scope_params` 谓词 | admin-routes-leftovers 车道（不编号，2026-12-05） | 用例 `http_identity::admin_request_logs::end_user_key_breakdown_sums_to_the_unsplit_end_user_spend_of_the_same_window`（各拆分之和等于同窗口 `scope_type=end_user` 合计）、`http_identity::admin_request_logs::another_organizations_end_user_never_appears_in_a_key_breakdown`；A.2 六行转实现中，g33-spend 六行转 route |
 | §8.26.5（裁定 67，agent） | agent 的 key 拆分：`GET /admin/v1/analytics/keys?agent_id=`（含 `model_group_id`、`search`），按 `spend_events.agent_billing_id` 求和，口径与可见范围同 end_user（`KeyOwner::Agent`、`agent_key_totals` 与 end_user 并列） | agent-definitions 车道（不编号，2026-12-05，裁定 63 之后） | 用例 `http_identity::admin_request_logs::agent_key_breakdown_sums_to_the_unsplit_key_spend_of_the_same_window`（各 agent 拆分加未归属费用等于同窗口不拆分 key 合计）、`http_identity::admin_request_logs::another_organizations_agent_never_appears_in_a_key_breakdown`；A.2 三行改指用例，g33-spend 三行转 route |
 | 附录 A.2 余项 | policies（删全部版本、validate）、evals cancel、provider 前缀 batches | admin-routes-leftovers 车道 | 语义待用户确认项见进度台账本车道一节 |
+| §8.25.1 公开端点、§8.11.9 `ui-settings`（console-fixes 2026-12-06，P1-4） | 品牌（theme 限 light/dark、logo、favicon、banner）在 console 生效；导航两列表（`nav_visibility`、`page_access`）经 `GET /admin/v1/me` 的 `navigation` 返回并在 console 生效（裁定 82、83）；落地页按 `page_access` 选第一个打开的页面 | console-fixes 车道（不编号） | 用例 `console::pages_shell::*` 八个新例、`http_identity::admin_settings::me_carries_the_page_lists_that_bind_the_caller_and_none_bind_a_ui_settings_writer`、`http_identity::admin_settings::ui_config_is_public_minimal_no_cache_and_has_a_fixed_key_set`、`domain::settings::each_namespace_rejects_unknown_fields_and_validates_bounds` |
+| §8.25.2 B `guardrails-monitor`（裁定 4，P2-13） | 评估设置的浏览器存储按登录用户分键 | console-fixes 车道 | 用例 `pages_usage::evaluation_settings_saved_by_one_user_are_not_read_by_another_user_of_the_browser` |
+| §8.11 总述"列表的可见范围只有一处来源"（visible-scope-sweep 2026-12-06，审计 I36–I74） | 管理列表与 get 的范围只取 `visible_scope`（`admin_reach`、`reached_orgs`），在查询里收窄；删除 5 处 `actor_orgs` 副本与 `list_all` 加内存过滤 | visible-scope-sweep 车道（不编号） | 用例见进度台账本车道一节 |
+| §8.11.5 MCP 列表（I41–I47）、§8.10.23 | servers、toolsets、openapi specs、grants、sessions 与 `me` 视图按可见范围读取 | visible-scope-sweep 车道 | 归属 P7，本车道只改授权与范围 |
+| §8.11.9 alerting（I68–I72） | 告警历史与通道、路由、静默、检测器设置按可见范围读取 | visible-scope-sweep 车道 | 归属 P8 |
+| §8.11.8 `system/egress-ips`（I76，协调方裁定） | 改为 `system:read`，另放行持有某组织 `mcp_servers:write` 的调用方（裁定 139） | visible-scope-sweep 车道 | 矩阵行与 403 用例 |
+| §8.11 总述 `admin_reach` 混合范围（裁定 139） | 混合范围取并集，列表与 get 一致 | visible-scope-sweep 车道 | 用例 `an_org_admin_who_is_also_a_team_admin_elsewhere_lists_the_profiles_it_can_get` |
+| §8.10 `mcp-sessions` `org_id`（裁定 139，I45） | 平台与多组织读者必须指定 | visible-scope-sweep 车道 | 设计与路由文档回写 |
+| §8.10.16 默认价格（I75，协调方裁定，裁定 108、116） | 声明或改变 server 默认价格要求 `mcp-tool-prices` 写 | visible-scope-sweep 车道 | 归属 P7；矩阵行 |
+| §8.23.7 `GET /v1/agents`（裁定 124，I73）、agent identity（I36） | 列表与 A2A card 同一可达规则；identity 读与 agent 读同一目标 | visible-scope-sweep 车道 | 归属 P9 |
+| §8.23.6 harness session 读取（I74） | `owns_or_administers` | visible-scope-sweep 车道 | 归属 P9 |
 
 **反向（任务 → 设计条目）。** 无超范围任务。
 
@@ -1775,6 +1786,7 @@
 | 46、47、48 | §8.12、§4.1、路线图"阶段收尾"，设计 ADR-040 |
 | admin-routes-leftovers 车道（2026-12-05） | §8.17.4、§8.19.5、§8.23.17（裁定 53），§8.18.3 C，§8.26.5（含裁定 67 的 end_user/customer 拆分），附录 A.2 对应行 |
 | agent-definitions 车道（2026-12-05，裁定 63 之后） | §8.26.5（裁定 67 的 agent key 拆分，主表"§8.26.5（裁定 67，agent）"行） |
+| visible-scope-sweep 车道（2026-12-06，审计 I36–I76、裁定 124） | §8.11 总述"列表的可见范围只有一处来源"、§8.11.5、§8.11.8 `system/egress-ips`、§8.11.9、§8.10.16、§8.23.6、§8.23.7（主表对应 7 行） |
 
 **页面到任务（A.3.11 与 §8.25.2，每页一项验收）。** 顶层：`/login`、`/onboarding`、`/chat`、`/chat/api-keys`、`/chat/usage`、`/chat/models`、`/chat/integrations`、`/chat/logs`、`/chat/credentials`、`/connect`、`/model_hub`、`/model_hub_table`、`/moyai` 在 Task 37，A.3.11 列出的 `dashboard` 是 `(dashboard)` 路由组的外壳，在 Task 36。控制台 39 页：`change-password` 在 37，`api-keys`、`access-groups`、`budgets`、`organizations`、`projects`、`tag-management`、`teams`、`users` 在 38，`admin-panel` 在 39，`models-and-endpoints`、`router-settings`、`cost-tracking`、`caching`、`api-reference`、`transform-request` 在 40，`home`、`usage`、`model-insights`、`logs`、`cost-optimization`、`guardrails-monitor`、`tool-policies`、`lens` 在 41，`logging-and-alerts`、`guardrails`、`policies`、`prompts`、`mcp-servers`、`vector-stores` 在 42，`agents`、`memory`、`skills`、`workflows`、`search-tools`、`model-hub-table`、`telemetry`、`ui-theme`、`playground` 在 43。合计 1 + 8 + 1 + 6 + 8 + 6 + 9 = 39。
 
@@ -1969,3 +1981,15 @@
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付；§8.17、§8.18、§8.19 只有上述子节由本计划车道交付，其余子节仍归原阶段。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（ruling 96，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M7（T11）：ruling 96 只出现在页面规格行，没有对照表行。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.25.2 `/moyai` 与 `telemetry` 页行、附录 A.3.11 moyai 与 telemetry 行（[用户裁定 2026-12-06：ruling 96]）：静态不适用提示，只显示固定文案、不调用任何 API，导航仍隐藏；`pages.json` 功能键 `not_applicable_notice`，`api` 为空 | console `src/pages/registry.tsx` 的 `FlagPage`；vitest 用例 `moyai::not_applicable_notice`（`console/src/pages/top.test.tsx`，断言除 `/ui/v1/config` 与 `/admin/v1/me` 外无请求）、`telemetry::not_applicable_notice`（`console/src/pages/platform.test.tsx`），由 `console::pages_top`、`console::pages_platform` 的 vitest 套件运行（live 欠账见 `docs/parity/live_debts.toml`） | 已实现 |
+
+### 双向审查结论（ruling 96 补行）
+
+**核对范围**：设计 §8.25.2 两行与附录 A.3.11 两行中 ruling 96 段；本计划控制台页面任务。**正向**：一行覆盖四处同文的裁定段。**反向**：回指上述四处。**不匹配清单**：无。

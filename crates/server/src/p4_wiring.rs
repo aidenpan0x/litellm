@@ -82,6 +82,7 @@ use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::integrations::PgOpsAlertWriter;
 use litellm_infra_postgres::passthrough::PgPassthroughRepo;
+use litellm_infra_postgres::pool_auth::PgCredential;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::resources::PgResourceRepo;
 use litellm_infra_postgres::responses::{PgCancelSubscription, PgResponseRepo};
@@ -289,13 +290,16 @@ pub(crate) fn builtin_routes() -> Result<Vec<PassthroughRoute>, RouteError> {
         "/models",
         "/ocr",
     ];
-    const FIXED: [&str; 12] = [
+    const FIXED: [&str; 15] = [
         "/v2/rerank",
         "/embeddings",
         "/utils/model_info",
-        "/utils/supported_openai_params",
-        "/utils/token_counter",
-        "/utils/transform_request",
+        "/v1/utils/supported_params",
+        "/v1/utils/token_counter",
+        "/v1/utils/tokenize",
+        "/v1/utils/detokenize",
+        "/v1/utils/cost",
+        "/v1/utils/transform_request",
         "/api/event_logging/batch",
         "/vertex_ai/live",
         "/health/live",
@@ -367,6 +371,8 @@ pub(crate) struct Surface {
     cfg: ShutdownCfg,
     route_reload: Duration,
     listen_url: SecretValue,
+    /// How the cancel `LISTEN` session authenticates: as the pools do.
+    listen_credential: PgCredential,
     instance: InstanceId,
 }
 
@@ -670,6 +676,7 @@ where
         },
         route_reload: cfg.passthrough.route_reload_interval(),
         listen_url,
+        listen_credential: pools.credential().clone(),
         instance,
     })
 }
@@ -841,6 +848,7 @@ impl Surface {
         );
         set.spawn(follow_cancels(
             self.listen_url.clone(),
+            self.listen_credential.clone(),
             format!("{CANCEL_APPLICATION}_{}", self.instance),
             Arc::clone(&self.registry),
             stop.clone(),
@@ -857,12 +865,13 @@ impl Surface {
 /// again after a loss.
 async fn follow_cancels(
     url: SecretValue,
+    credential: PgCredential,
     application: String,
     registry: Arc<BackgroundRegistry>,
     stop: CancellationToken,
 ) {
     while !stop.is_cancelled() {
-        match PgCancelSubscription::connect(&url, &application).await {
+        match PgCancelSubscription::connect(&url, &credential, &application).await {
             Ok(subscription) => listen_for_cancels(subscription, &registry, stop.clone()).await,
             Err(error) => tracing::warn!(event = "background_cancel_subscribe_failed", %error),
         }

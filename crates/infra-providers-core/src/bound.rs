@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, Unboundable, UpperBound, apply_estimate_margin, image_service_unit,
-    output_cap, price_upper_bound, token_bound_usage, unit_upper_bound,
+    BilledUnits, BoundInputs, BoundUnit, PRICE_MISSING, Unboundable, UpperBound,
+    apply_estimate_margin, image_service_unit, output_cap, price_upper_bound, require_prices,
+    token_bound_usage, unit_upper_bound,
 };
 use litellm_domain::cost::catalog::{Capabilities as CatalogCapabilities, CatalogEntry};
 use litellm_domain::cost::price::Prices;
@@ -52,6 +53,16 @@ const THINKING_ALWAYS_ON_CAPABILITY: &str = "thinking_always_on";
 /// Content part types that carry a file or PDF in any of the OpenAI and Anthropic shapes.
 const FILE_PARTS: [&str; 3] = ["file", "document", "input_file"];
 const REASONING_OFF: &str = "none";
+
+/// Whether the enforced output cap a spec declares is still vouched for (design §7.4.6,
+/// [用户裁定 2026-12-06：ruling 88]). An appended spec's adapter keeps the spec it was built
+/// from until the next start; once the attestation that spec was served under is flagged
+/// breached, its cap is no longer trusted for any new call.
+pub trait CapTrust: Send + Sync {
+    /// False once the attestation of the spec `spec_id` at `hash` is breached.
+    fn cap_trusted(&self, spec_id: &str, hash: &[u8; 32]) -> bool;
+}
+
 #[derive(Clone)]
 pub struct SpecCostBound {
     spec: Arc<ValidatedSpec>,
@@ -59,6 +70,8 @@ pub struct SpecCostBound {
     clock: Arc<dyn Clock>,
     /// `cost_bound.estimate_margin_permille` (E-T10-1 ①), applied to a `count_tokens` input.
     estimate_margin_permille: u32,
+    /// Read on every bound; `None` for a spec whose trust cannot change while it runs (built-in).
+    cap_trust: Option<Arc<dyn CapTrust>>,
 }
 
 impl SpecCostBound {
@@ -73,7 +86,23 @@ impl SpecCostBound {
             prices,
             clock,
             estimate_margin_permille,
+            cap_trust: None,
         }
+    }
+
+    /// This bound reading `trust` before it trusts the spec's enforced output cap.
+    pub fn with_cap_trust(mut self, trust: Arc<dyn CapTrust>) -> SpecCostBound {
+        self.cap_trust = Some(trust);
+        self
+    }
+
+    /// The spec declares its output cap enforced and nothing has revoked that since.
+    fn cap_enforced(&self, cb: &CostBoundSpec) -> bool {
+        cb.output_cap_enforced
+            && self
+                .cap_trust
+                .as_ref()
+                .is_none_or(|trust| trust.cap_trusted(&self.spec.spec().id, &self.spec.hash()))
     }
 
     /// Input: the counted tokens (an estimating `count_tokens` widened by the margin) plus the
@@ -142,7 +171,7 @@ impl SpecCostBound {
         };
         let unenforced = SpecProtocol::of(req.body.protocol())
             .is_some_and(|p| cb.output_cap_unenforced.contains(&p));
-        if !cb.output_cap_enforced || unenforced {
+        if !self.cap_enforced(cb) || unenforced {
             return Err(fail("output_text", "output_cap_not_enforced"));
         }
         let reasoning = caps.supports.contains(REASONING_CAPABILITY)
@@ -179,11 +208,30 @@ impl SpecCostBound {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
+        // Ruling 118: the entry and the price of every unit the service bills come first, so no
+        // softer reason below masks a missing price.
+        let entry = self
+            .prices
+            .model_for(price, d.row, &self.id(), &model_of(d), req.priced_at)
+            .ok_or(fail("cost", PRICE_MISSING))?;
         let no_evidence = fail(service.name(), "no_evidence");
         let declared = self.spec.spec().services.get(&service).ok_or(no_evidence)?;
         let FrozenBody::Media(body) = &req.body else {
             return Err(fail(service.name(), "protocol_not_served"));
         };
+        let prices = &entry.lowered.prices;
+        let output_seconds = declared.native.as_deref().is_some_and(|id| {
+            SERVICE_IMPLS
+                .get(id)
+                .is_some_and(|native| native.bills_output_seconds())
+        });
+        let ctx = PricingContext {
+            at: self.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        let billed = service_billed(service, declared.units, body, prices, output_seconds)?;
+        require_prices(prices, &entry.lowered.adjustments, &billed, &ctx)?;
         let request_bounded = declared.native.as_deref().is_none_or(|id| {
             SERVICE_IMPLS
                 .get(id)
@@ -192,16 +240,6 @@ impl SpecCostBound {
         if !request_bounded {
             return Err(no_evidence);
         }
-        let entry = self
-            .prices
-            .model_for(price, d.row, &self.id(), &model_of(d), req.priced_at)
-            .ok_or(fail("cost", "price_missing"))?;
-        let prices = &entry.lowered.prices;
-        let output_seconds = declared.native.as_deref().is_some_and(|id| {
-            SERVICE_IMPLS
-                .get(id)
-                .is_some_and(|native| native.bills_output_seconds())
-        });
         let usage = match service {
             SpecService::Rerank
             | SpecService::Moderations
@@ -211,11 +249,6 @@ impl SpecCostBound {
                 self.text_service_usage(service, declared, body, req, &entry)?
             }
             _ => media_service_usage(service, declared.units, body, prices, output_seconds)?,
-        };
-        let ctx = PricingContext {
-            at: self.clock.now(),
-            explicit_cache: false,
-            price_version: *price,
         };
         price_upper_bound(prices, &entry.lowered.adjustments, &usage, &ctx)
     }
@@ -337,13 +370,55 @@ fn add_bound(
     Ok(())
 }
 
-fn media_service_usage(
+/// The units a service request bills, named before any fact of the request is read (ruling 118):
+/// the units `text_service_usage` and `media_units` bound.
+fn service_billed(
     service: SpecService,
     units: ServiceUnits,
     body: &MediaBody,
     prices: &Prices,
     output_seconds: bool,
-) -> Result<Usage, Unboundable> {
+) -> Result<BilledUnits, Unboundable> {
+    let billed = BilledUnits::of(&Usage::estimated());
+    Ok(match (service, units) {
+        (SpecService::Moderations | SpecService::Rerank, ServiceUnits::Tokens) => {
+            billed.input_tokens()
+        }
+        (SpecService::Rerank, ServiceUnits::SearchUnits) => {
+            billed.service(ServiceUnit::RerankSearchUnits)
+        }
+        (SpecService::Rerank, ServiceUnits::Queries) => billed.service(ServiceUnit::RerankQueries),
+        (SpecService::Decisions | SpecService::Extraction, ServiceUnits::Tokens) => {
+            let billed = billed.input_tokens().output_tokens();
+            if bound_inputs(body).image_in_n.is_some_and(|n| n > 0) {
+                billed.image_in_tokens()
+            } else {
+                billed
+            }
+        }
+        (SpecService::Ocr, ServiceUnits::Pages) => {
+            let billed = billed.service(ServiceUnit::OcrPages);
+            if matches!(body, MediaBody::Ocr(call) if ocr_annotated(&call.request)) {
+                billed.service(ServiceUnit::OcrAnnotationPages)
+            } else {
+                billed
+            }
+        }
+        _ => media_units(service, units, body, prices, output_seconds)?
+            .into_iter()
+            .fold(billed, |billed, (unit, _)| billed.service(unit)),
+    })
+}
+
+/// The service units an image, transcription or speech request bills, each with the rule that
+/// bounds its quantity.
+fn media_units(
+    service: SpecService,
+    units: ServiceUnits,
+    body: &MediaBody,
+    prices: &Prices,
+    output_seconds: bool,
+) -> Result<Vec<(ServiceUnit, BoundUnit)>, Unboundable> {
     let (fixed, bound_unit) = match (service, units) {
         (
             SpecService::ImagesGenerate | SpecService::ImagesEdit | SpecService::ImagesVariation,
@@ -361,32 +436,41 @@ fn media_service_usage(
         }
         _ => return Err(fail(service.name(), "units_not_bounded")),
     };
-    let mut inputs = bound_inputs(body);
-    inputs.image_n = inputs.image_n.map(|n| n.max(1));
     let unit = match fixed {
         Some(unit) => unit,
-        None => image_service_unit(prices, &inputs)?,
+        None => image_service_unit(prices, &media_inputs(body))?,
     };
+    let mut units = vec![(unit, bound_unit)];
+    if output_seconds && service == SpecService::AudioTranscription {
+        units.push((ServiceUnit::AudioOutSeconds, BoundUnit::AudioOutSeconds));
+    }
+    if matches!(body, MediaBody::ImageEdit(_) | MediaBody::ImageVariation(_)) {
+        units.push((ServiceUnit::ImageInCount, BoundUnit::ImageInCount));
+    }
+    Ok(units)
+}
+
+/// The request's facts, an image request counting at least one image.
+fn media_inputs(body: &MediaBody) -> BoundInputs {
+    let mut inputs = bound_inputs(body);
+    inputs.image_n = inputs.image_n.map(|n| n.max(1));
+    inputs
+}
+
+fn media_service_usage(
+    service: SpecService,
+    units: ServiceUnits,
+    body: &MediaBody,
+    prices: &Prices,
+    output_seconds: bool,
+) -> Result<Usage, Unboundable> {
+    let inputs = media_inputs(body);
     let mut usage = Usage {
         requests: 1,
         ..Usage::estimated()
     };
-    add_bound(&mut usage, &inputs, unit, bound_unit)?;
-    if output_seconds && service == SpecService::AudioTranscription {
-        add_bound(
-            &mut usage,
-            &inputs,
-            ServiceUnit::AudioOutSeconds,
-            BoundUnit::AudioOutSeconds,
-        )?;
-    }
-    if matches!(body, MediaBody::ImageEdit(_) | MediaBody::ImageVariation(_)) {
-        add_bound(
-            &mut usage,
-            &inputs,
-            ServiceUnit::ImageInCount,
-            BoundUnit::ImageInCount,
-        )?;
+    for (unit, bound_unit) in media_units(service, units, body, prices, output_seconds)? {
+        add_bound(&mut usage, &inputs, unit, bound_unit)?;
     }
     Ok(usage)
 }
@@ -668,7 +752,23 @@ impl CostBoundProvider for SpecCostBound {
         let entry = self
             .prices
             .model_for(price, d.row, &self.id(), &model_of(d), req.priced_at)
-            .ok_or(fail("cost", "price_missing"))?;
+            .ok_or(fail("cost", PRICE_MISSING))?;
+        let ctx = PricingContext {
+            at: self.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        let prices = &entry.lowered.prices;
+        let adjustments = &entry.lowered.adjustments;
+        let call = Usage {
+            service_tier: requested_tier(&req.body),
+            ..Usage::estimated()
+        };
+        let billed = match &req.body {
+            FrozenBody::Embeddings(_) => BilledUnits::of(&call).input_tokens(),
+            _ => BilledUnits::of(&call).input_tokens().output_tokens(),
+        };
+        require_prices(prices, adjustments, &billed, &ctx)?;
         let caps = &entry.capabilities;
         let output = self.output(cb, req, caps)?;
         if cb.server_tools == ServerTools::Unbounded && server_tool(&req.body) {
@@ -687,17 +787,6 @@ impl CostBoundProvider for SpecCostBound {
             n: req.n,
             streaming: req.streaming,
             ..BoundInputs::default()
-        };
-        let ctx = PricingContext {
-            at: self.clock.now(),
-            explicit_cache: false,
-            price_version: *price,
-        };
-        let prices = &entry.lowered.prices;
-        let adjustments = &entry.lowered.adjustments;
-        let call = Usage {
-            service_tier: requested_tier(&req.body),
-            ..Usage::estimated()
         };
         let usage = token_bound_usage(prices, adjustments, &inputs, &call, &ctx)?;
         price_upper_bound(prices, adjustments, &usage, &ctx)

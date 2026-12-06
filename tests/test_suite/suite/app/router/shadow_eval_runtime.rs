@@ -22,6 +22,7 @@ use litellm_app::jobs::{Job, ShadowEvalCloseJob};
 use litellm_app::router::smart::shadow_consumer::{
     ArmAccess, GroupNames, KeyArmAccess, ShadowEvalConsumer,
 };
+use litellm_app::router::smart::shadow_evals::{JobRead, job_json};
 use litellm_app::router::smart::shadow_jobs::{ActiveLegs, FunnelCounters, FunnelFlusher, Stage};
 use litellm_app::router::smart::shadow_runner::{ReplayCalls, ShadowRunner, SwapSource};
 use litellm_app::router::smart::shadow_stage::{
@@ -40,6 +41,7 @@ use litellm_domain::ids::{
 use litellm_domain::integrations::{EventBody, EventKind, IntegrationEvent};
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::smart_routing::shadow::{Staged, StagedTurn, Surface};
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
@@ -47,9 +49,10 @@ use litellm_domain::usage::event::{EventControls, UsageEvent, UsageEventStatus};
 use litellm_ports::blob::{ChunkSealer, SealFailure};
 use litellm_ports::cache::{RetentionError, RetentionSource};
 use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
+use litellm_ports::provider::UpstreamError;
 use litellm_ports::shadow_evals::{
-    ActiveLeg, AttemptOutcome, LegFunnel, NewAttempt, ShadowEvalRunRepo, ShadowEvalStoreError,
-    Target, TargetKind,
+    ActiveLeg, AttemptCell, AttemptOutcome, LegFunnel, LegOutcomes, LegRow, NewAttempt,
+    ShadowEvalRunRepo, ShadowEvalStoreError, Target, TargetKind,
 };
 use litellm_ports::smart_state::{ShadowStage, SmartStateError};
 use litellm_protocol::chat;
@@ -193,6 +196,8 @@ enum Answer {
     NoCost(String),
     Denied,
     TimedOut,
+    /// The upstream failed and named its own error code.
+    Upstream(String),
 }
 
 struct Seen {
@@ -285,6 +290,13 @@ impl ReplayCalls for Calls {
                 Answer::NoCost(text) => Ok((completion(&text), None)),
                 Answer::Denied => Err(SubCallError::BudgetDenied(AdmissionFailure::Forbidden)),
                 Answer::TimedOut => Err(SubCallError::Timeout),
+                Answer::Upstream(code) => Err(SubCallError::Upstream(UpstreamError {
+                    class: UpstreamErrorClass::BadRequest,
+                    status: Some(400),
+                    provider_code: Some(code),
+                    retry_after: None,
+                    sent: true,
+                })),
             }
         })
     }
@@ -963,6 +975,37 @@ async fn a_failed_arm_or_a_call_without_a_reported_cost_is_an_error_never_a_zero
     }
 }
 
+/// Ruling 112: the job read shows the last error text, so an upstream failure records only the
+/// gateway's own code, never what the upstream said about it.
+#[tokio::test]
+async fn an_upstream_failure_records_the_gateway_code_and_never_the_upstream_text() {
+    let probe = principal();
+    let mut leg = leg_for(&probe, 1);
+    leg.routers.truncate(1);
+    let (hit, _) = sampled_and_not(&leg);
+    let calls = Arc::new(Calls::default());
+    calls.push(
+        UsageOrigin::ShadowEval,
+        Answer::Upstream("vendor said: invalid key sk-live-123".to_owned()),
+    );
+    let w = world(
+        vec![leg],
+        Some(Ok(Some(Staged::Turn(Box::new(turn(None)))))),
+        true,
+        calls,
+        false,
+        16,
+    )
+    .await;
+
+    w.handle(usage_of(&w.principal, hit, UsageOrigin::User))
+        .await;
+
+    let attempts = w.repo.attempts();
+    assert_eq!(attempts[0].outcome, AttemptOutcome::Error);
+    assert_eq!(attempts[0].error.as_deref(), Some("upstream_error"));
+}
+
 #[tokio::test]
 async fn an_arm_that_already_has_an_attempt_is_not_replayed_again() {
     let probe = principal();
@@ -1593,4 +1636,276 @@ async fn an_arm_whose_model_the_key_allows_is_replayed() {
 
     assert_eq!(w.repo.attempts().len(), 2);
     assert_eq!(w.pending(leg.id).withheld, 0);
+}
+
+// ---------------------------------------------------------------- the summaries of a job
+
+fn summary_leg(id: u64, team: u64, funnel: LegFunnel, outcomes: LegOutcomes) -> LegRow {
+    LegRow {
+        id: ShadowEvalJobId::new(u(id)),
+        group_id: u(1),
+        owner: None,
+        target: Target {
+            kind: TargetKind::Team,
+            id: u(team),
+        },
+        routers: vec![ModelGroupId::new(u(50)), ModelGroupId::new(u(51))],
+        models: Vec::new(),
+        reverse: false,
+        baseline_model: None,
+        judge_model: "judge".to_owned(),
+        shadow_percentage: Decimal::from(5),
+        max_budget: Some(Decimal::from(10)),
+        created_at: jiff::Timestamp::UNIX_EPOCH,
+        ends_at: jiff::Timestamp::UNIX_EPOCH,
+        stopped_at: None,
+        funnel,
+        outcomes,
+    }
+}
+
+/// A cell of `leg`: `(real, shadow, tie)` verdicts, `confidences` recorded with sum
+/// `confidence_sum`, the spends in cents, the cache-served and the unpriced turns.
+fn cell(
+    leg: u64,
+    (tier, model, router): (Option<&str>, &str, u64),
+    (real, shadow, tie): (u64, u64, u64),
+    (confidence_sum, confidences): (f64, u64),
+    (real_spend, shadow_spend, cache_hit_turns, unpriced_turns): (i64, i64, u64, u64),
+) -> AttemptCell {
+    AttemptCell {
+        leg: ShadowEvalJobId::new(u(leg)),
+        tier: tier.map(str::to_owned),
+        real_model: Some(model.to_owned()),
+        router: Some(ModelGroupId::new(u(router))),
+        turns: real + shadow + tie,
+        real_wins: real,
+        shadow_wins: shadow,
+        ties: tie,
+        confidence_sum,
+        confidences,
+        real_spend: cents(real_spend),
+        shadow_spend: cents(shadow_spend),
+        cache_hit_turns,
+        unpriced_turns,
+    }
+}
+
+fn group_of<'a>(slices: &'a Value, group: &str) -> &'a Value {
+    slices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|slice| slice["group"] == group)
+        .unwrap_or_else(|| panic!("no slice {group} in {slices}"))
+}
+
+/// Design §8.24.7 "汇总（按 tier、模型、leg、路由器）在读取时从 attempts 计算": the read of a job folds
+/// its judged attempt cells by tier (an unclassified turn under `UNCLASSIFIED`), by the model that
+/// served the real arm, by router arm and per leg; rates are shares of judged turns, the mean
+/// confidence counts only recorded confidences, the job totals sum every leg's errors, judge cost
+/// and funnel, and slices come most judged turns first.
+#[test]
+fn the_read_of_a_job_summarizes_its_judged_attempts_by_tier_model_router_and_leg() {
+    let legs = [
+        summary_leg(
+            10,
+            20,
+            LegFunnel {
+                not_sampled: 7,
+                shed: 1,
+                ..LegFunnel::default()
+            },
+            LegOutcomes {
+                error: 2,
+                judge_cost: cents(30),
+                ..LegOutcomes::default()
+            },
+        ),
+        summary_leg(
+            11,
+            21,
+            LegFunnel {
+                withheld: 3,
+                ..LegFunnel::default()
+            },
+            LegOutcomes {
+                error: 1,
+                judge_cost: cents(20),
+                ..LegOutcomes::default()
+            },
+        ),
+    ];
+    let cells = [
+        cell(
+            10,
+            (Some("SIMPLE"), "gpt-a", 50),
+            (1, 2, 1),
+            (3.0, 4),
+            (40, 16, 0, 3),
+        ),
+        cell(
+            10,
+            (Some("COMPLEX"), "gpt-b", 51),
+            (2, 0, 0),
+            (1.0, 1),
+            (30, 50, 1, 0),
+        ),
+        cell(11, (None, "gpt-a", 50), (0, 1, 0), (0.9, 1), (5, 1, 0, 1)),
+    ];
+
+    let read = JobRead {
+        cells: cells.to_vec(),
+        ..JobRead::default()
+    };
+    let job = job_json(&legs, Some(&read)).unwrap();
+    let summaries = &job["summaries"];
+
+    let tiers: Vec<&str> = summaries["by_tier"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|slice| slice["group"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tiers,
+        ["SIMPLE", "COMPLEX", "UNCLASSIFIED"],
+        "most judged turns first"
+    );
+    let simple = group_of(&summaries["by_tier"], "SIMPLE");
+    assert_eq!(simple["turns"], 4);
+    assert_eq!(simple["real_win_rate_pct"], 25.0);
+    assert_eq!(simple["shadow_win_rate_pct"], 50.0);
+    assert_eq!(simple["tie_rate_pct"], 25.0);
+    assert_eq!(simple["avg_judge_confidence"], 0.75);
+    assert_eq!(simple["real_spend"], "0.40");
+    assert_eq!(simple["shadow_spend"], "0.16");
+    let complex = group_of(&summaries["by_tier"], "COMPLEX");
+    assert_eq!(
+        complex["avg_judge_confidence"], 1.0,
+        "only the recorded confidence counts"
+    );
+    assert_eq!(complex["cache_hit_turns"], 1);
+    assert_eq!(complex["unpriced_turns"], 0);
+    assert_eq!(
+        group_of(&summaries["by_tier"], "SIMPLE")["unpriced_turns"],
+        3
+    );
+    assert_eq!(
+        group_of(&summaries["by_tier"], "UNCLASSIFIED")["unpriced_turns"],
+        1
+    );
+    assert_eq!(
+        group_of(&summaries["by_tier"], "UNCLASSIFIED")["shadow_win_rate_pct"],
+        100.0
+    );
+
+    let gpt_a = group_of(&summaries["by_model"], "gpt-a");
+    assert_eq!(gpt_a["turns"], 5, "both legs' turns on the model");
+    assert_eq!(gpt_a["real_win_rate_pct"], 20.0);
+    assert_eq!(gpt_a["shadow_win_rate_pct"], 60.0);
+    assert_eq!(gpt_a["avg_judge_confidence"], 0.78);
+    assert_eq!(gpt_a["real_spend"], "0.45");
+    assert_eq!(
+        gpt_a["unpriced_turns"], 4,
+        "both legs' unpriced turns on the model"
+    );
+    assert_eq!(group_of(&summaries["by_model"], "gpt-b")["turns"], 2);
+
+    let router_a = group_of(&summaries["by_router"], &u(50).to_string());
+    assert_eq!(router_a["turns"], 5);
+    assert_eq!(router_a["shadow_spend"], "0.17");
+    assert_eq!(router_a["unpriced_turns"], 4);
+    assert_eq!(
+        group_of(&summaries["by_router"], &u(51).to_string())["turns"],
+        2
+    );
+
+    assert_eq!(summaries["judged"], 7);
+    assert_eq!(summaries["unpriced_turns"], 4);
+    assert_eq!(
+        summaries["errors"], 3,
+        "error attempts are counted, not judged"
+    );
+    assert_eq!(summaries["judge_cost"], "0.50");
+    assert_eq!(summaries["overall_shadow_win_rate_pct"], 42.9);
+    assert_eq!(summaries["overall_tie_rate_pct"], 14.3);
+    assert_eq!(summaries["sampled_real_spend"], "0.75");
+    assert_eq!(summaries["sampled_shadow_spend"], "0.67");
+    assert_eq!(
+        summaries["funnel"],
+        json!({"not_sampled": 7, "unjudgeable": 0, "shed": 1, "withheld": 3})
+    );
+
+    let first = &job["legs"][0]["verdicts"];
+    assert_eq!(first["group"], TeamId::new(u(20)).to_string());
+    assert_eq!(first["turns"], 6, "only the leg's own cells");
+    assert_eq!(first["unpriced_turns"], 3);
+    assert_eq!(job["legs"][1]["verdicts"]["turns"], 1);
+    assert_eq!(job["legs"][1]["verdicts"]["unpriced_turns"], 1);
+}
+
+/// A list shows no summaries and no verdicts; a read before anything was judged shows `null`
+/// summaries and `null` verdicts instead of empty zero rates.
+#[test]
+fn a_list_and_a_job_with_nothing_judged_show_no_summaries() {
+    let legs = [summary_leg(
+        10,
+        20,
+        LegFunnel::default(),
+        LegOutcomes::default(),
+    )];
+    let cells = [cell(
+        10,
+        (Some("SIMPLE"), "gpt-a", 50),
+        (1, 0, 0),
+        (0.5, 1),
+        (1, 1, 0, 0),
+    )];
+
+    let listed = job_json(&legs, None).unwrap();
+    assert!(listed["summaries"].is_null());
+    assert!(listed["legs"][0]["verdicts"].is_null());
+    let unjudged = job_json(&legs, Some(&JobRead::default())).unwrap();
+    assert!(unjudged["summaries"].is_null());
+    assert!(unjudged["legs"][0]["verdicts"].is_null());
+    let judged = JobRead {
+        cells: cells.to_vec(),
+        ..JobRead::default()
+    };
+    let judged = job_json(&legs, Some(&judged)).unwrap();
+    assert_eq!(judged["summaries"]["judged"], 1);
+}
+
+/// Ruling 112 (design §8.24.7): the read of a job shows the text of its most recent error attempt
+/// and each leg's target name, a leg whose target has no name shows `null`, and a list shows
+/// neither.
+#[test]
+fn the_read_of_a_job_shows_its_last_error_and_target_names_and_a_list_shows_neither() {
+    let legs = [
+        summary_leg(10, 20, LegFunnel::default(), LegOutcomes::default()),
+        summary_leg(11, 21, LegFunnel::default(), LegOutcomes::default()),
+    ];
+    let read = JobRead {
+        last_error: Some("upstream_error".to_owned()),
+        target_names: vec![(ShadowEvalJobId::new(u(11)), "support team".to_owned())],
+        ..JobRead::default()
+    };
+
+    let job = job_json(&legs, Some(&read)).unwrap();
+    assert_eq!(job["last_error"], "upstream_error");
+    assert!(
+        job["legs"][0]["target_name"].is_null(),
+        "a target without a name: {job}"
+    );
+    assert_eq!(
+        job["legs"][1]["target_name"], "support team",
+        "the name of the leg's own target"
+    );
+    let quiet = job_json(&legs, Some(&JobRead::default())).unwrap();
+    assert!(quiet["last_error"].is_null(), "no attempt failed");
+
+    let listed = job_json(&legs, None).unwrap();
+    assert!(listed["last_error"].is_null());
+    assert!(listed["legs"][1]["target_name"].is_null());
 }

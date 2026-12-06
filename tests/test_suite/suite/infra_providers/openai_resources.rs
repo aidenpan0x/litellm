@@ -630,6 +630,39 @@ async fn vector_store_create_and_search_build_expected_requests() {
     );
 }
 
+/// User ruling 122: a key the vector store types do not name never goes on under the key.
+#[tokio::test]
+async fn vector_store_create_attach_search_with_unknown_field_are_refused() {
+    let rig = Rig::new().await;
+    let view = rig.target.view();
+    let span = tracing::Span::none();
+    let store = ProviderResourceRef::new("vs_1");
+    let create: vector_stores::CreateRequest =
+        serde_json::from_value(json!({"name": "docs", "__unknown__": 1})).unwrap();
+    assert!(
+        VectorStoresProvider::create_on(&rig.adapter, call(create, &view, &rig.creds, &span))
+            .await
+            .is_err()
+    );
+    let attach: vector_stores::CreateFileRequest =
+        serde_json::from_value(json!({"file_id": "file-1", "__unknown__": 1})).unwrap();
+    assert!(
+        rig.adapter
+            .create_file_on(&store, call(attach, &view, &rig.creds, &span))
+            .await
+            .is_err()
+    );
+    let search: vector_stores::SearchRequest =
+        serde_json::from_value(json!({"query": "q", "__unknown__": 1})).unwrap();
+    assert!(
+        rig.adapter
+            .search_on(&store, call(search, &view, &rig.creds, &span))
+            .await
+            .is_err()
+    );
+    assert!(rig.server.requests().is_empty(), "nothing was sent");
+}
+
 #[tokio::test]
 async fn vector_store_files_are_addressed_below_their_store() {
     let rig = Rig::new().await;
@@ -662,6 +695,62 @@ async fn vector_store_files_are_addressed_below_their_store() {
     assert_eq!(requests[0].path, "/v1/vector_stores/vs_1/files");
     assert_eq!(requests[1].path, "/v1/vector_stores/vs_1/files/file-1");
     assert_eq!(requests[1].method, "DELETE");
+}
+
+/// [用户裁定 2026-12-06：ruling 91] The reference's OpenAI vector store files config: an update
+/// posts only the string attributes but `hidden_params` below the file, and the content is read
+/// from `.../content` and passed back as the provider paged it.
+#[tokio::test]
+async fn vector_store_file_update_sends_only_visible_string_attributes_and_content_is_read_below_the_file()
+ {
+    let rig = Rig::new().await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"id": "file-1", "object": "vector_store.file", "vector_store_id": "vs_1",
+                "status": "completed", "attributes": {"team": "red"}}),
+    ));
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"object": "vector_store.file_content.page",
+                "data": [{"type": "text", "text": "chunk one"}],
+                "has_more": false, "next_page": null}),
+    ));
+    let view = rig.target.view();
+    let store = ProviderResourceRef::new("vs_1");
+    let file = ProviderResourceRef::new("file-1");
+    let update: vector_stores::UpdateFileRequest = serde_json::from_value(json!({
+        "attributes": {"team": "red", "year": 2026, "draft": true, "hidden_params": "x"}
+    }))
+    .unwrap();
+    let updated = rig
+        .adapter
+        .update_file_on(&view, &rig.creds, &store, &file, &update)
+        .await
+        .unwrap();
+    assert_eq!(updated.status.as_deref(), Some("completed"));
+    let content = rig
+        .adapter
+        .file_content_on(&view, &rig.creds, &store, &file)
+        .await
+        .unwrap();
+    assert_eq!(
+        content.data,
+        Some(json!([{"type": "text", "text": "chunk one"}]))
+    );
+    assert_eq!(content.has_more, Some(false));
+    let requests = rig.server.requests();
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/v1/vector_stores/vs_1/files/file-1");
+    assert_eq!(requests[0].json(), json!({"attributes": {"team": "red"}}));
+    assert_eq!(requests[1].method, "GET");
+    assert_eq!(
+        requests[1].path,
+        "/v1/vector_stores/vs_1/files/file-1/content"
+    );
+    let unknown = serde_json::from_value::<vector_stores::UpdateFileRequest>(
+        json!({"attributes": {}, "file_id": "file-2"}),
+    );
+    assert!(unknown.is_err(), "a field beside attributes is refused");
 }
 
 #[tokio::test]

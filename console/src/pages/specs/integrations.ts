@@ -26,6 +26,8 @@ const SERVER_FIELDS: readonly Field[] = [
   names('forward_headers'),
   text('visibility'),
   text('network_exposure'),
+  // Every server states its default per-call price; "0" is a free server (ruling 108).
+  text('default_cost_per_query', true),
 ];
 
 /** Integration, guardrail, policy, prompt, MCP and vector store pages. Request bodies whose shape
@@ -98,11 +100,11 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
       rowActions: [remove(`${GUARDRAILS}/{id}`, 'guardrails:write')],
     }),
     provider_param_schema: list('/admin/v1/guardrail-drivers'),
-    test_apply: form('test', { method: 'POST', path: `${GUARDRAILS}/test`, needs: 'guardrails:test', fields: [body] }),
+    test_apply: form('test', { method: 'POST', path: `${GUARDRAILS}/test`, needs: 'guardrails:write', fields: [body] }),
     cel_rule_test: form('test', {
       method: 'POST',
       path: `${GUARDRAILS}/test`,
-      needs: 'guardrails:test',
+      needs: 'guardrails:write',
       fields: [json('draft', true), text('mode', true), names('texts')],
     }),
     blocked_words_validate: [
@@ -123,7 +125,7 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
     realtime_test: form('test', {
       method: 'POST',
       path: `${GUARDRAILS}/test`,
-      needs: 'guardrails:test',
+      needs: 'guardrails:write',
       body: { mode: 'realtime_input_transcription' },
       fields: [json('draft', true), names('texts')],
     }),
@@ -183,7 +185,7 @@ export const integrationSpecs: Readonly<Record<string, PageSpec>> = {
   'mcp-servers': {
     server_crud_import_discover_openapi: [
       list(MCP, {
-        columns: ['id', 'name', 'transport', 'url', 'visibility', 'network_exposure', 'approval_status', 'owner_org', 'version'],
+        columns: ['id', 'name', 'transport', 'url', 'visibility', 'network_exposure', 'approval_status', 'default_cost_per_query', 'price_unstated', 'owner_org', 'version'],
         filters: ['org_id'],
         create: { method: 'POST', path: MCP, needs: 'mcp_servers:write', fields: SERVER_FIELDS },
         rowActions: [remove(`${MCP}/{id}`, 'mcp_servers:write')],

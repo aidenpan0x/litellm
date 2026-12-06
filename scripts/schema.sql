@@ -203,7 +203,11 @@ CREATE TABLE credentials (
   CHECK (NOT per_user_oauth OR (credential_kind = 'oauth_device' AND owner_user_id IS NULL AND allowed_provider IN ('github_copilot', 'chatgpt'))),
   -- [用户裁定 2026-12-05：ruling 47] 部署级 oauth_device（平台保存 refresh token 并定时刷新）已移除，oauth_device 只作个人连接的模板
   CHECK (credential_kind <> 'oauth_device' OR per_user_oauth),
-  CHECK (credential_kind <> 'workload_identity' OR owner_org IS NULL)
+  CHECK (credential_kind <> 'workload_identity' OR owner_org IS NULL),
+  -- [实现期回写 2026-12-06：组织私有凭证 crypto-shred]（§6.1、§8.16）：组织删除后由 dek_crypto_shred 任务清空密文与包裹的 DEK 并置 shredded_at，
+  -- 行保留（已软删除的 deployment 等仍以外键引用）；shred 后的行不参与 KEK rewrap 与在用 KEK 统计
+  shredded_at timestamptz,
+  CHECK (shredded_at IS NULL OR (owner_org IS NOT NULL AND octet_length(ciphertext) = 0 AND octet_length(wrapped_dek) = 0))
 );
 CREATE UNIQUE INDEX credentials_owner_name ON credentials (owner_org, name) NULLS NOT DISTINCT;
 CREATE INDEX credentials_kek ON credentials (kek_id);
@@ -321,7 +325,7 @@ CREATE TABLE sandbox_profiles (
   disk_mib bigint CHECK (disk_mib > 0), pids integer CHECK (pids > 0),
   max_session_seconds integer NOT NULL CHECK (max_session_seconds > 0), max_turn_seconds integer NOT NULL CHECK (max_turn_seconds > 0),
   egress_policy jsonb NOT NULL DEFAULT '{"mode":"deny_all_except_gateway"}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
-  price_per_second numeric CHECK (price_per_second >= 0), price_per_session numeric CHECK (price_per_session >= 0),
+  price_per_second numeric NOT NULL CHECK (price_per_second >= 0), price_per_session numeric NOT NULL CHECK (price_per_session >= 0),
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
@@ -342,6 +346,7 @@ CREATE TABLE harness_sessions (
   native_session_id text, runner_id text, workspace_ref text,
   created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, last_turn_at timestamptz,
   heartbeat_at timestamptz, turn_started_at timestamptz,
+  max_session_seconds integer NOT NULL CHECK (max_session_seconds > 0),
   billed_turns integer NOT NULL DEFAULT 0 CHECK (billed_turns >= 0), billed_seconds bigint NOT NULL DEFAULT 0 CHECK (billed_seconds >= 0),
   billing_op uuid, billing_event_at timestamptz, billing_catalog uuid, billing_overrides bigint CHECK (billing_overrides >= 0),
   billing_attempted_at timestamptz,
@@ -420,6 +425,14 @@ CREATE TABLE autorouter_baseline_observations (
   revision bigint NOT NULL, data text NOT NULL, publication text, conflicted boolean NOT NULL DEFAULT false
 );
 CREATE INDEX autorouter_baseline_observations_order ON autorouter_baseline_observations (scope, started_at, request_id);
+-- 产品遥测报告（§8.23.12，ruling 130）：报告 JSON（schema_version=1）按窗口保存，keyset 按 (window_end, id) 读取；
+-- 保留期由 platform_retention 按 created_at 清理（[retention] telemetry_report_days）
+CREATE TABLE telemetry_reports (
+  id uuid PRIMARY KEY, window_start timestamptz NOT NULL, window_end timestamptz NOT NULL CHECK (window_end >= window_start),
+  report jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX telemetry_reports_window ON telemetry_reports (window_end, id);
+CREATE INDEX telemetry_reports_created ON telemetry_reports (created_at);
 CREATE TABLE shadow_eval_jobs (
   id uuid PRIMARY KEY, group_id uuid NOT NULL, owner_org uuid REFERENCES organizations (id),
   target_type text NOT NULL CHECK (target_type IN ('key','team','user')), target_id uuid NOT NULL,
@@ -686,13 +699,19 @@ CREATE TABLE team_deks (
 );
 CREATE INDEX team_deks_kek ON team_deks (kek_id);
 -- 延迟效果（§6.1、§8.16）：与级联删除同一事务写入，由 leader 任务在前置条件满足后执行并置 completed_at
+-- [实现期回写 2026-12-06：组织私有凭证 crypto-shred]：kind = org_credential_shred 按组织登记（org_id），在组织删除的同一事务写入
 CREATE TABLE deferred_effects (
-  kind text NOT NULL CHECK (kind IN ('dek_crypto_shred')),
-  team_id uuid NOT NULL REFERENCES teams (id),
+  kind text NOT NULL CHECK (kind IN ('dek_crypto_shred','org_credential_shred')),
+  team_id uuid REFERENCES teams (id),
+  org_id uuid REFERENCES organizations (id),
   created_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz,
-  PRIMARY KEY (kind, team_id)
+  CHECK ((kind = 'dek_crypto_shred' AND team_id IS NOT NULL AND org_id IS NULL)
+         OR (kind = 'org_credential_shred' AND org_id IS NOT NULL AND team_id IS NULL))
 );
-CREATE INDEX deferred_effects_pending ON deferred_effects (kind, team_id) WHERE completed_at IS NULL;
+CREATE UNIQUE INDEX deferred_effects_team ON deferred_effects (kind, team_id) WHERE team_id IS NOT NULL;
+CREATE UNIQUE INDEX deferred_effects_org ON deferred_effects (kind, org_id) WHERE org_id IS NOT NULL;
+CREATE INDEX deferred_effects_pending ON deferred_effects (kind, team_id) WHERE completed_at IS NULL AND team_id IS NOT NULL;
+CREATE INDEX deferred_effects_org_pending ON deferred_effects (kind, org_id) WHERE completed_at IS NULL AND org_id IS NOT NULL;
 CREATE TABLE kek_state (
   id smallint PRIMARY KEY CHECK (id = 1), active_kek_id text NOT NULL, target_kek_id text,
   phase text NOT NULL DEFAULT 'idle' CHECK (phase IN ('idle','waiting_for_instances','rewrapping')),
@@ -1426,6 +1445,22 @@ CREATE TABLE managed_resource_bindings (
   PRIMARY KEY (resource_id, deployment_id)
 );
 CREATE INDEX managed_resource_bindings_deployment ON managed_resource_bindings (deployment_id);
+-- [用户裁定 2026-12-06：ruling 80] 丢失的 provider 副本（§8.18.10）：FileCopier 的副本删除（discard）失败时记下的墓碑，
+-- 由补偿任务按退避重试删除；provider 对象 id 以资源所属 team 的 DEK 加密（AAD `<resource>:<deployment>:lost-copy`），
+-- owner_org 是凭证所有者（deployment 的组织，全局 deployment 为 NULL）；pending 的行阻止该 team 的 DEK shred 与该组织的凭证 shred
+CREATE TABLE lost_provider_copies (
+  id uuid PRIMARY KEY, resource_id text NOT NULL REFERENCES managed_resources (id), kind text NOT NULL CHECK (kind <> ''),
+  team_id uuid NOT NULL REFERENCES teams (id), owner_org uuid REFERENCES organizations (id),
+  deployment_id uuid NOT NULL REFERENCES deployments (id), provider text NOT NULL CHECK (provider <> ''),
+  provider_object_enc bytea NOT NULL,
+  state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','deleted','exhausted')),
+  attempts integer NOT NULL DEFAULT 1 CHECK (attempts >= 0), next_attempt_at timestamptz NOT NULL, last_error text,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX lost_provider_copies_due ON lost_provider_copies (next_attempt_at) WHERE state = 'pending';
+CREATE INDEX lost_provider_copies_team ON lost_provider_copies (team_id) WHERE state = 'pending';
+CREATE INDEX lost_provider_copies_org ON lost_provider_copies (owner_org) WHERE state = 'pending';
+CREATE INDEX lost_provider_copies_deployment ON lost_provider_copies (deployment_id) WHERE state = 'pending';
 
 -- 异步作业（§8.18.6.1）：job_id 同时是托管资源 id；internal_id 与该资源一致，是 billing_operations.async_job_id 的逻辑引用（不建外键，同 parent_operation_id）
 CREATE TABLE async_jobs (
@@ -1466,13 +1501,14 @@ CREATE TABLE batch_input_lines (
   file_id text PRIMARY KEY REFERENCES managed_resources (id), lines_enc bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
 
--- 配置定义的透传端点（§8.18.9）。org_id 为 NULL 表示全局端点
+-- 配置定义的透传端点（§8.18.9）。org_id 为 NULL 表示全局端点。
+-- cost_per_request NOT NULL 且无默认值（ruling 107、113）：未写价格的行无法存入，免费端点显式写 0
 CREATE TABLE passthrough_endpoints (
   id uuid PRIMARY KEY, org_id uuid REFERENCES organizations (id),
   path text NOT NULL CHECK (path ~ '^/[^\s]*$'), target text NOT NULL CHECK (target <> ''),
   inject_credential_id uuid REFERENCES credentials (id),
   auth text NOT NULL DEFAULT 'required' CHECK (auth IN ('required','none')),
-  cost_per_request numeric NOT NULL DEFAULT 0 CHECK (cost_per_request >= 0), max_cost_per_request numeric CHECK (max_cost_per_request >= 0),
+  cost_per_request numeric NOT NULL CHECK (cost_per_request >= 0), max_cost_per_request numeric CHECK (max_cost_per_request >= 0),
   usage_parser jsonb, body_limit_bytes bigint CHECK (body_limit_bytes > 0), allow_streaming boolean NOT NULL DEFAULT false,
   methods text[] NOT NULL DEFAULT '{GET,POST,PUT,DELETE,PATCH}' CHECK (cardinality(methods) >= 1 AND methods <@ ARRAY['GET','POST','PUT','DELETE','PATCH','HEAD','OPTIONS']::text[]),
   include_subpath boolean NOT NULL DEFAULT false, allowed_headers text[] NOT NULL DEFAULT '{}',

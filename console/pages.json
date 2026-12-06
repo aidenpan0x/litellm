@@ -246,11 +246,9 @@
       "requires": [],
       "gated": [],
       "functions": [
-        "flag_gated_connect_code"
+        "not_applicable_notice"
       ],
-      "api": [
-        "/ui/v1/config"
-      ],
+      "api": [],
       "depends": [
         "A.4"
       ]
@@ -700,7 +698,7 @@
       ],
       "api": [
         "/admin/v1/me/playground-keys",
-        "/utils/transform_request"
+        "/v1/utils/transform_request"
       ],
       "depends": [
         "P4"
@@ -1247,11 +1245,9 @@
       "requires": [],
       "gated": [],
       "functions": [
-        "flag_gated_switch_and_report_preview"
+        "not_applicable_notice"
       ],
-      "api": [
-        "/ui/v1/config"
-      ],
+      "api": [],
       "depends": [
         "A.4"
       ]

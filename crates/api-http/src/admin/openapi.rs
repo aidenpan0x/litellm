@@ -203,6 +203,12 @@ pub struct MeReply {
     pub teams: Vec<String>,
     #[schema(value_type = Vec<Object>)]
     pub roles: Vec<serde_json::Value>,
+    /// The `ui-settings` page lists that bind this caller: `nav_visibility` (pages the navigation
+    /// lists) and `page_access` (pages the console opens); an empty list sets no limit, both are
+    /// empty for a holder of `ui_settings:write`; null when they could not be read (the console
+    /// then opens no page).
+    #[schema(value_type = Option<Object>)]
+    pub navigation: Option<serde_json::Value>,
 }
 
 /// `{"id"}`: the row that a create made.
@@ -642,6 +648,8 @@ pub struct GrantBody {
         super::models::ProvidersReply,
         super::models::ProviderView,
         super::models::VisibilityBody,
+        super::oauth_clients::OauthGrantView,
+        super::oauth_clients::OauthGrantsReply,
         super::organizations::CreateBody,
         super::organizations::OrgDeleteEffects,
         super::organizations::OrgView,
@@ -738,6 +746,7 @@ pub struct GrantBody {
         super::search_tools::SearchDenyByDefaultReply,
         super::search_tools::SearchProbeReply,
         super::search_tools::SearchToolProvidersReply,
+        super::search_tools::CallableSearchToolView,
         super::search_tools::SearchToolView,
         super::spend::SpendEventsReply,
         super::spend::SpendEventView,
@@ -2769,6 +2778,15 @@ const TABLE_ROUTES: &[TableRoute] = &[
     ),
     (
         "GET",
+        "/admin/v1/search-tools/callable",
+        "search-tools",
+        "callable",
+        Request::None,
+        Reply::Page("CallableSearchToolView"),
+        NO_HEADERS,
+    ),
+    (
+        "GET",
         "/admin/v1/search-tools/providers",
         "search-tools",
         "providers",
@@ -2846,6 +2864,24 @@ const TABLE_ROUTES: &[TableRoute] = &[
         "list_sessions",
         Request::None,
         Reply::Page("SessionView"),
+        NO_HEADERS,
+    ),
+    (
+        "GET",
+        "/admin/v1/oauth-clients",
+        "oauth-clients",
+        "list_oauth_grants",
+        Request::None,
+        Reply::Ok("OauthGrantsReply"),
+        NO_HEADERS,
+    ),
+    (
+        "DELETE",
+        "/admin/v1/oauth-clients/{grant_id}",
+        "oauth-clients",
+        "revoke_oauth_grant",
+        Request::None,
+        Reply::NoContent,
         NO_HEADERS,
     ),
     (

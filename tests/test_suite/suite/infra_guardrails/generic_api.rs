@@ -1367,7 +1367,7 @@ mod live {
 
     use super::*;
 
-    async fn roundtrip(
+    async fn live_roundtrip(
         test: &str,
         vars: &[&str],
         driver: Arc<dyn GuardrailDriver>,
@@ -1410,8 +1410,8 @@ mod live {
 
     #[tokio::test]
     async fn deepkeep_roundtrip() {
-        roundtrip(
-            "live::deepkeep::roundtrip",
+        live_roundtrip(
+            &litellm_test_suite::test_id!(),
             &[
                 "LITELLM_TEST_DEEPKEEP_API_BASE",
                 "LITELLM_TEST_DEEPKEEP_API_KEY",
@@ -1436,8 +1436,8 @@ mod live {
 
     #[tokio::test]
     async fn reco_roundtrip() {
-        roundtrip(
-            "live::reco::roundtrip",
+        live_roundtrip(
+            &litellm_test_suite::test_id!(),
             &["LITELLM_TEST_RECO_API_BASE", "LITELLM_TEST_RECO_TENANT_ID"],
             Arc::new(RecoDriver::new()),
             |env| {
@@ -1458,8 +1458,8 @@ mod live {
 
     #[tokio::test]
     async fn wingback_roundtrip() {
-        roundtrip(
-            "live::wingback::roundtrip",
+        live_roundtrip(
+            &litellm_test_suite::test_id!(),
             &["LITELLM_TEST_WINGBACK_API_KEY"],
             Arc::new(WingbackDriver::new()),
             |env| {
@@ -1475,8 +1475,8 @@ mod live {
 
     #[tokio::test]
     async fn qostodian_nexus_roundtrip() {
-        roundtrip(
-            "live::qostodian_nexus::roundtrip",
+        live_roundtrip(
+            &litellm_test_suite::test_id!(),
             &["LITELLM_TEST_QOSTODIAN_API_BASE"],
             Arc::new(QostodianNexusDriver::new()),
             |env| {

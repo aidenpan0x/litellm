@@ -117,8 +117,8 @@ struct ProfileDbRow {
     max_turn_seconds: i32,
     egress_policy: Value,
     allowed_harnesses: Vec<String>,
-    price_per_second: Option<Decimal>,
-    price_per_session: Option<Decimal>,
+    price_per_second: Decimal,
+    price_per_session: Decimal,
     created_us: i64,
     updated_us: i64,
     version: i64,
@@ -132,6 +132,7 @@ impl ProfileDbRow {
             .map(|name| name.parse::<Harness>())
             .collect::<Result<BTreeSet<_>, _>>()
             .map_err(|()| db("unreadable allowed_harnesses value"))?;
+        let id = SandboxProfileId::new(from_uuid(self.id));
         let profile = SandboxProfile {
             backend: self.backend.parse().map_err(db)?,
             image: self
@@ -154,7 +155,7 @@ impl ProfileDbRow {
             },
         };
         Ok(StoredSandboxProfile {
-            id: SandboxProfileId::new(from_uuid(self.id)),
+            id,
             owner_org: self.owner_org.map(|org| OrgId::new(from_uuid(org))),
             parent: self
                 .parent_profile_id
@@ -269,7 +270,7 @@ fn price_in(content: &Value, profile: SandboxProfileId) -> Result<SandboxPrice, 
         .get(OVERRIDES_KEY)
         .and_then(|models| models.get(price_entry_name(profile)))
         .and_then(Value::as_object)
-        .map(SandboxPrice::from_override_entry)
+        .and_then(SandboxPrice::from_override_entry)
         .ok_or(SandboxRepoError::PriceOverride)
 }
 

@@ -137,8 +137,15 @@ credential = "aws-platform"
     )
 }
 
+/// The gateway over the platform seed. The model is priced by an override version: no catalog row
+/// names an inference profile ARN, and an unpriced model is refused at admission before any
+/// credential is resolved (user ruling 71, 2026-12-06).
 async fn open(case: &str, upstream: &Bedrock) -> Gateway {
-    Gateway::open_seeded(case, &platform_seed(&upstream.base), None, |_| {}).await
+    let prices = serde_json::json!({ "model_price_overrides": { MODEL_ARN: {
+        "input_cost_per_token": 0.000_000_06,
+        "output_cost_per_token": 0.000_000_24,
+    }}});
+    Gateway::open_seeded_priced(case, &platform_seed(&upstream.base), prices).await
 }
 
 fn chat_body(model: &str) -> String {
@@ -347,5 +354,13 @@ async fn an_organization_row_never_reads_a_platform_secret() {
     let reply = chat(&gateway, ORG_GROUP).await;
     assert_eq!(reply.status, 500, "{}", reply.body);
     assert!(upstream.scopes().is_empty());
+    // Refused as a reference of an organization row before any resolution is tried: the servers
+    // hold their secrets as files, and a reference that merely failed to resolve would log
+    // `a credential reference cannot be resolved` instead.
+    let output = gateway.server().output_text();
+    assert!(
+        output.contains("an organization's credential holds a secret reference"),
+        "{output}"
+    );
     tenant.close().await;
 }

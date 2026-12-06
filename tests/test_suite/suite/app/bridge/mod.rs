@@ -1,11 +1,11 @@
-//! Bridges B1–B10 request direction and target selection (§7.5, D18): the client requests are
+//! Bridges B1–B9 request direction and target selection (§7.5, D18): the client requests are
 //! written here; every expected target body is written out independently of the bridge code.
 
 mod audio_speech;
 mod b1_b6;
-mod b7_b10;
+mod b7_b9;
 mod recorded_b1_b5;
-mod recorded_b6_b10;
+mod recorded_b6_b9;
 mod select;
 
 use litellm_app::bridge::{BridgeCx, BridgeError, EffortTable, Fidelity, LossyReport, ModelCaps};

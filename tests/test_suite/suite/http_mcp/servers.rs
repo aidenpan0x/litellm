@@ -183,6 +183,7 @@ fn server(name: &str, org: Option<OrgId>, url: &str) -> Value {
         "url": url,
         "auth": {"kind": "none"},
         "static_headers": {"x-team": "canary-header-value-7f3a"},
+        "default_cost_per_query": "0",
     })
 }
 
@@ -1015,5 +1016,238 @@ async fn only_the_platform_can_create_a_stdio_server_and_only_as_a_global_one() 
         .await
         .unwrap();
     assert_eq!(stored, Some(0), "no refused definition is stored");
+    w.close().await;
+}
+
+/// Coordinator ruling 108 of 2026-12-06: a create or a submission states the server's default
+/// per-call price (its `*` price row); one without it, or with a negative or non-decimal one, is
+/// refused naming the field and stores nothing, and an explicit `"0"` is a free server. A server
+/// stored without one reads as `price_unstated` until an update states a price.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_a_default_price_is_refused_naming_the_field_and_an_explicit_zero_is_free()
+{
+    let w = world("http_mcp_servers_default_price").await;
+    let admin = w.org_admin(w.org_a);
+    let url = "https://mcp.example.com/mcp";
+    let mut unstated = server("unpriced", Some(w.org_a), url);
+    unstated
+        .as_object_mut()
+        .unwrap()
+        .remove("default_cost_per_query");
+    let mut negative = server("unpriced", Some(w.org_a), url);
+    negative["default_cost_per_query"] = json!("-0.01");
+    let mut not_decimal = server("unpriced", Some(w.org_a), url);
+    not_decimal["default_cost_per_query"] = json!("free");
+    for (path, actor) in [
+        ("/admin/v1/mcp-servers", admin.as_str()),
+        ("/admin/v1/mcp-server-submissions", "platform"),
+    ] {
+        for body in [&unstated, &negative, &not_decimal] {
+            let (status, refused) = w.call("POST", path, actor, &[], Some(body.clone())).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path} {body}: {refused}"
+            );
+            assert_eq!(refused["error"]["code"], "invalid_server_settings");
+            assert_eq!(
+                refused["error"]["details"]["field"], "default_cost_per_query",
+                "{refused}"
+            );
+        }
+    }
+    let stored = sqlx::query_scalar!("SELECT count(*) FROM mcp_servers WHERE name = 'unpriced'")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(0), "no refused server is stored");
+
+    let (status, created) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            &admin,
+            &[],
+            Some(server("free_one", Some(w.org_a), url)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["default_cost_per_query"], "0");
+    assert_eq!(created["price_unstated"], false);
+    let id = created["id"].as_str().unwrap().to_owned();
+    let path = format!("/admin/v1/mcp-servers/{id}");
+
+    // A server stored before the rule (no `*` row) reads as unstated; an update without a price
+    // keeps it so, an update with one states it.
+    sqlx::query!(
+        "DELETE FROM mcp_tool_prices WHERE server_id = $1 AND tool_name = '*'",
+        litellm_infra_postgres::ids::to_uuid(id.parse::<Ulid>().unwrap())
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let (status, row) = w.call("GET", &path, &admin, &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["price_unstated"], true);
+    assert_eq!(row["default_cost_per_query"], Value::Null);
+    let put = async |version: &Value, body: Value| {
+        let if_match = [("if-match", version.as_u64().unwrap().to_string())];
+        w.call("PUT", &path, &admin, &if_match, Some(body)).await
+    };
+    let (status, row) = put(&row["version"], unstated_update(&w, url)).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["price_unstated"], true);
+    let mut priced = server("free_one", Some(w.org_a), url);
+    priced["default_cost_per_query"] = json!("0.05");
+    let (status, row) = put(&row["version"], priced).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["default_cost_per_query"], "0.05");
+    assert_eq!(row["price_unstated"], false);
+    w.close().await;
+}
+
+/// The body of an update of `free_one` that states no default price.
+fn unstated_update(w: &World, url: &str) -> Value {
+    let mut body = server("free_one", Some(w.org_a), url);
+    body.as_object_mut()
+        .unwrap()
+        .remove("default_cost_per_query");
+    body
+}
+
+fn listed_ids(listed: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+async fn created_server(w: &World, actor: &str, name: &str, org: Option<OrgId>) -> String {
+    let (status, created) = w
+        .call(
+            "POST",
+            "/admin/v1/mcp-servers",
+            actor,
+            &[],
+            Some(server(name, org, "https://mcp.example.org/mcp")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    created["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_admin_lists_its_org_servers_without_org_id_and_never_another_orgs() {
+    let w = world("http_mcp_servers_visible_scope").await;
+    created_server(&w, "platform", "global_one", None).await;
+    let mine = created_server(&w, &w.org_admin(w.org_a), "org_a_one", Some(w.org_a)).await;
+    let theirs = created_server(&w, &w.org_admin(w.org_b), "org_b_one", Some(w.org_b)).await;
+    let (status, listed) = w
+        .call("GET", "/admin/v1/mcp-servers", &w.org_admin(w.org_a), &[], None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(
+        listed_ids(&listed),
+        [mine.clone()],
+        "org A lists its own servers without naming them, not the global or org B's"
+    );
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers/{theirs}"),
+            &w.org_admin(w.org_a),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "org B's server is 404 on get");
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers?org_id={}", w.org_b),
+            &w.org_admin(w.org_a),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "naming org B never widens");
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_platform_viewer_list_includes_org_rows_like_get() {
+    let w = world("http_mcp_servers_platform_list").await;
+    let global = created_server(&w, "platform", "global_one", None).await;
+    let mine = created_server(&w, &w.org_admin(w.org_a), "org_a_one", Some(w.org_a)).await;
+    let theirs = created_server(&w, &w.org_admin(w.org_b), "org_b_one", Some(w.org_b)).await;
+    let (status, listed) = w
+        .call("GET", "/admin/v1/mcp-servers", "platform-viewer", &[], None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let mut all = vec![global, mine.clone(), theirs];
+    all.sort();
+    assert_eq!(listed_ids(&listed), all, "ruling 81: global and every org's rows");
+    for id in &all {
+        let (status, _) = w
+            .call(
+                "GET",
+                &format!("/admin/v1/mcp-servers/{id}"),
+                "platform-viewer",
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{id}");
+    }
+    let (status, narrowed) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-servers?org_id={}", w.org_a),
+            "platform-viewer",
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed_ids(&narrowed), [mine], "org_id narrows inside the scope");
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_admin_lists_its_toolsets_without_org_id_and_another_orgs_toolset_is_404() {
+    let w = world("http_mcp_toolsets_visible_scope").await;
+    let mut ids = Vec::new();
+    for org in [w.org_a, w.org_b] {
+        let (status, created) = w
+            .call(
+                "POST",
+                "/admin/v1/mcp-toolsets",
+                &w.org_admin(org),
+                &[],
+                Some(json!({"owner_org": org.to_string(), "name": "set", "tools": {}})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        ids.push(created["id"].as_str().unwrap().to_owned());
+    }
+    let (status, listed) = w
+        .call("GET", "/admin/v1/mcp-toolsets", &w.org_admin(w.org_a), &[], None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed_ids(&listed), [ids[0].clone()]);
+    let (status, _) = w
+        .call(
+            "GET",
+            &format!("/admin/v1/mcp-toolsets/{}", ids[1]),
+            &w.org_admin(w.org_a),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     w.close().await;
 }

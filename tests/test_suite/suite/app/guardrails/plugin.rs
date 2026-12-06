@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_app::guardrails::plugin::{
-    BLOCKED_CODE, GuardrailPlugin, GuardrailPluginSpec, plugin_id,
+    BLOCKED_CODE, GuardrailPlugin, GuardrailPluginSpec, GuardrailReport, REPORT_FIELD, plugin_id,
 };
 use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
 use litellm_app::guardrails::view::{ChunkText, GuardrailView, view_for};
@@ -29,8 +29,8 @@ use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::clock::Clock;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ModelCallError, ModelCallReply,
-    ModelCallRequest, ModelCaller, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ModelCallError,
+    ModelCallReply, ModelCallRequest, ModelCaller, ResolvedGuardrail, Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::plugin::{
@@ -62,6 +62,8 @@ enum Behavior {
     Mask,
     Unreachable,
     Route(ModelGroupId),
+    /// Allows the request and blocks the response.
+    BlockResponse,
 }
 
 struct ProbeDriver {
@@ -80,6 +82,10 @@ impl GuardrailDriver for ProbeDriver {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(
@@ -106,6 +112,10 @@ impl GuardrailDriver for ProbeDriver {
                 }
                 Behavior::Unreachable => Err(DriverFailure::Unreachable),
                 Behavior::Route(group) => Ok(Verdict::Route(*group)),
+                Behavior::BlockResponse if cx.mode == Mode::PostCall => {
+                    Ok(blocked(BlockStatus::BadRequest))
+                }
+                Behavior::BlockResponse => Ok(Verdict::Allow),
                 Behavior::Mask => {
                     let texts: Vec<TextEdit> = cx
                         .input
@@ -642,4 +652,198 @@ async fn a_metered_plugin_states_what_its_hooks_cost_and_a_free_one_states_nothi
             .get(&plugin_id(gid(1)), Hook::DuringCall);
         assert_eq!(stated.map(|settlement| settlement.vendor), expected);
     }
+}
+
+fn named(behavior: Behavior, modes: &[Mode], failure: FailurePolicy, name: &str) -> Built {
+    let (runner, calls) = runner(behavior);
+    let mut spec = spec(modes, failure, Protocol::Chat);
+    spec.name = name.to_owned();
+    Built {
+        plugin: Arc::new(GuardrailPlugin::new(runner, spec).unwrap()),
+        calls,
+    }
+}
+
+#[tokio::test]
+async fn the_guardrail_report_names_each_guardrail_that_ran_with_its_verdict_only() {
+    let masking = named(
+        Behavior::Mask,
+        &[Mode::PreCall],
+        FailurePolicy::default(),
+        "pii",
+    );
+    let allowing = named(
+        Behavior::Allow,
+        &[Mode::PreCall, Mode::PostCall],
+        FailurePolicy::default(),
+        "tone",
+    );
+    let idle = named(
+        Behavior::Allow,
+        &[Mode::DuringCall],
+        FailurePolicy::default(),
+        "idle",
+    );
+    let report = GuardrailReport::new(vec![
+        Arc::clone(&masking.plugin),
+        Arc::clone(&allowing.plugin),
+        Arc::clone(&idle.plugin),
+    ]);
+    let chain = PluginChain::new(
+        vec![
+            masking.plugin.binding(PluginMode::Blocking),
+            allowing.plugin.binding(PluginMode::Blocking),
+            idle.plugin.binding(PluginMode::Blocking),
+            report.binding(),
+        ],
+        false,
+    )
+    .unwrap();
+    let mut ctx = context();
+    assert_eq!(
+        chain.pre_call(&mut ctx).await.unwrap(),
+        PreCallEffect::RequestModified
+    );
+    let out = chain.post_call(&ctx, answer("fine")).await.unwrap();
+    assert_eq!(
+        out.body[REPORT_FIELD],
+        json!([
+            { "guardrail": "pii", "verdict": "rewrite" },
+            { "guardrail": "tone", "verdict": "pass" },
+        ]),
+        "a guardrail that did not run is left out"
+    );
+    assert_eq!(out.body["choices"][0]["message"]["content"], "fine");
+    let shown = out.body[REPORT_FIELD].to_string();
+    for detail in [SECRET, "[REDACTED]", "policy", "plugin_probe"] {
+        assert!(!shown.contains(detail), "{shown}");
+    }
+}
+
+/// Ruling 104 ①: a `Route` verdict changed where the request goes, so it is reported as `rewrite`.
+#[tokio::test]
+async fn a_route_verdict_is_reported_as_rewrite_not_pass() {
+    let target = ModelGroupId::new(Ulid::from_parts(9, 9));
+    let routing = named(
+        Behavior::Route(target),
+        &[Mode::PreCall],
+        FailurePolicy::default(),
+        "router",
+    );
+    let report = GuardrailReport::new(vec![Arc::clone(&routing.plugin)]);
+    let chain = PluginChain::new(
+        vec![
+            routing.plugin.binding(PluginMode::Blocking),
+            report.binding(),
+        ],
+        false,
+    )
+    .unwrap();
+    let mut ctx = context();
+    chain.pre_call(&mut ctx).await.unwrap();
+    assert_eq!(routing.plugin.route(), Some(target));
+    let out = chain.post_call(&ctx, answer("fine")).await.unwrap();
+    assert_eq!(
+        out.body[REPORT_FIELD],
+        json!([{ "guardrail": "router", "verdict": "rewrite" }])
+    );
+}
+
+/// Ruling 104 ②: a guardrail that ran in several modes is listed once, with the most severe
+/// verdict of its checks (`block` > `rewrite` > `pass`), in whichever mode it came.
+#[tokio::test]
+async fn a_guardrail_checked_in_several_modes_is_listed_once_with_its_most_severe_verdict() {
+    let masking = named(
+        Behavior::Mask,
+        &[Mode::PreCall, Mode::PostCall],
+        FailurePolicy::default(),
+        "pii",
+    );
+    let report = GuardrailReport::new(vec![Arc::clone(&masking.plugin)]);
+    let chain = PluginChain::new(
+        vec![
+            masking.plugin.binding(PluginMode::Blocking),
+            report.binding(),
+        ],
+        false,
+    )
+    .unwrap();
+    let mut ctx = context();
+    assert_eq!(
+        chain.pre_call(&mut ctx).await.unwrap(),
+        PreCallEffect::RequestModified
+    );
+    let out = chain.post_call(&ctx, answer("fine")).await.unwrap();
+    assert_eq!(masking.calls.load(Ordering::SeqCst), 2, "both modes ran");
+    assert_eq!(
+        out.body[REPORT_FIELD],
+        json!([{ "guardrail": "pii", "verdict": "rewrite" }]),
+        "a rewritten request and a passed response are one rewrite entry"
+    );
+
+    let late = named(
+        Behavior::BlockResponse,
+        &[Mode::PreCall, Mode::PostCall],
+        FailurePolicy::default(),
+        "tone",
+    );
+    let chain = chain_of(&late, PluginMode::Blocking);
+    let mut ctx = context();
+    assert_eq!(
+        chain.pre_call(&mut ctx).await.unwrap(),
+        PreCallEffect::Unchanged
+    );
+    assert!(chain.post_call(&ctx, answer("fine")).await.is_err());
+    assert_eq!(late.calls.load(Ordering::SeqCst), 2, "both modes ran");
+    assert_eq!(
+        GuardrailReport::new(vec![Arc::clone(&late.plugin)]).entries(),
+        vec![json!({ "guardrail": "tone", "verdict": "block" })],
+        "a passed request and a blocked response are one block entry"
+    );
+}
+
+#[tokio::test]
+async fn a_refusing_check_reports_block_and_a_failed_open_one_reports_pass() {
+    let blocking = named(
+        Behavior::Block(BlockStatus::Forbidden),
+        &[Mode::PreCall],
+        FailurePolicy::default(),
+        "pii",
+    );
+    let chain = chain_of(&blocking, PluginMode::Blocking);
+    assert!(chain.pre_call(&mut context()).await.is_err());
+    assert_eq!(
+        GuardrailReport::new(vec![Arc::clone(&blocking.plugin)]).entries(),
+        vec![json!({ "guardrail": "pii", "verdict": "block" })]
+    );
+
+    let closed = named(
+        Behavior::Unreachable,
+        &[Mode::PreCall],
+        FailurePolicy::default(),
+        "vendor",
+    );
+    assert!(
+        chain_of(&closed, PluginMode::Blocking)
+            .pre_call(&mut context())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        GuardrailReport::new(vec![Arc::clone(&closed.plugin)]).entries(),
+        vec![json!({ "guardrail": "vendor", "verdict": "block" })],
+        "a fail-closed refusal is a block"
+    );
+
+    let open = FailurePolicy::new(OnFail::Open, OnFail::Open, Duration::from_secs(2), 0).unwrap();
+    let permissive = named(Behavior::Unreachable, &[Mode::PreCall], open, "vendor");
+    chain_of(&permissive, PluginMode::Blocking)
+        .pre_call(&mut context())
+        .await
+        .unwrap();
+    assert_eq!(
+        GuardrailReport::new(vec![Arc::clone(&permissive.plugin)]).entries(),
+        vec![json!({ "guardrail": "vendor", "verdict": "pass" })],
+        "a failure that let the request through is a pass"
+    );
 }

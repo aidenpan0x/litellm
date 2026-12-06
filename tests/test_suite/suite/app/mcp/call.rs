@@ -28,6 +28,7 @@ use litellm_domain::mcp::filter::ScanVerdict;
 use litellm_domain::mcp::name::PrefixSep;
 use litellm_domain::mcp::permission::Effective;
 use litellm_domain::mcp::pin::ToolDef;
+use litellm_domain::mcp::price::TOOL_PRICE_MISSING;
 use litellm_domain::mcp::session::{RouteScope, UpstreamRef};
 use litellm_infra_mcp::McpUpstreamHeaders;
 use litellm_infra_postgres::billing::PgBillingRepo;
@@ -850,7 +851,7 @@ async fn priced_stdio_tool_call_settles_through_the_mcp_billing() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn unpriced_tool_creates_no_operation_but_emits_zero_usage() {
+async fn free_tool_creates_no_operation_but_emits_zero_usage() {
     bounded(async {
         let rig = Rig::open("mcp_call_unpriced", e2e::Setup::default(), priced()).await;
         let outcome = rig.call_tool("free", json!({"text": "hi"})).await.unwrap();
@@ -859,6 +860,48 @@ async fn unpriced_tool_creates_no_operation_but_emits_zero_usage() {
         assert_eq!(rig.stack.operations().await, 0);
         assert!(rig.spend().await.is_empty());
         assert_eq!(rig.usage_events().await, 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+/// Coordinator ruling 108 of 2026-12-06: a tool whose server states no default price (`*` row) and
+/// no price of its own is refused at admission with `price_missing` (ruling 71), never billed at an
+/// implicit 0; a tool with its own row on the same server is still served.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_tool_without_a_price_row_on_a_server_without_a_default_price_is_refused_before_dispatch()
+{
+    bounded(async {
+        let mut rig = Rig::open("mcp_call_price_missing", e2e::Setup::default(), priced()).await;
+        sqlx::query!(
+            "DELETE FROM mcp_tool_prices WHERE server_id = $1 AND tool_name = '*'",
+            to_uuid(rig.stack.server.ulid())
+        )
+        .execute(&rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        rig.stack.publish().await;
+        let sent_before = rig.up.calls().len();
+        let refused = rig
+            .call_tool("free", json!({"text": "hi"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            McpCallError::Admission(AdmissionFailure::Unboundable(TOOL_PRICE_MISSING))
+        );
+        assert_eq!(refused.mapping().http_status, 400);
+        assert_eq!(refused.mapping().kind, "cost_unbounded");
+        assert_eq!(
+            rig.up.calls().len(),
+            sent_before,
+            "nothing reached the upstream"
+        );
+        assert_eq!(rig.stack.operations().await, 0);
+        assert_eq!(rig.usage_events().await, 0);
+        let outcome = rig.call(json!({"text": "priced"})).await.unwrap();
+        assert_eq!(outcome.usage.cost, money("0.25"));
         rig.close().await;
     })
     .await;
@@ -1126,7 +1169,7 @@ async fn timeout_settles_the_dispatched_call_at_its_price() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn pg_down_blocks_priced_but_not_unpriced_calls() {
+async fn pg_down_blocks_priced_but_not_free_calls() {
     bounded(async {
         let rig = Rig::open("mcp_call_pg_down", e2e::Setup::default(), priced()).await;
         let (quick, repo) = rig.stack.quick_repo().await;
@@ -2579,7 +2622,7 @@ mod tool_policy {
 
     #[tokio::test]
     #[serial_test::serial(pg_heavy)]
-    async fn with_pg_down_the_snapshot_policy_still_denies_and_unpriced_calls_still_run() {
+    async fn with_pg_down_the_snapshot_policy_still_denies_and_free_calls_still_run() {
         bounded(async {
             let mut rig = Rig::open("mcp_policy_pg_down", e2e::Setup::default(), priced()).await;
             rig.call_tool("free", json!({"text": "a"})).await.unwrap();

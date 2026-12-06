@@ -1349,6 +1349,31 @@ CREATE TABLE invitations (
 - [ ] **Step 6: 门禁**：`xtask zero-python`、`xtask deps`、`xtask license-keys --check` 均退出码 0；D3 单一入口由 Step 4 全量测试中的 `xtask::single_api_authenticator::only_api_auth_calls_the_virtual_key_authenticator`（Task 9′，扫描 `crates/api-http/src` 与 `crates/app/src`，含 P3 的 `crates/app/src/inference`）证明，不使用裸 grep（R-9）。
 - [ ] **Step 7: live 验收（D31）**：环境到位时 `LITELLM_TEST_MODE=release … cargo test --profile release-fast --test test_suite -- app::identity::scim::recorded app::identity::sso::entra app::identity::domains::verify_job xtask::license::pkcs11 app::identity::local::hibp` → passed；否则保持"实现中"并在提交正文列出缺失变量。
 - [ ] **Step 8: Commit（仅当 Step 1–7 引起修改时）**：`chore(p6): fix findings from p6 gate run`（正文写明本任务的全量编译次数）；随后按并行协议第 6 条整体合入 track A。
+- **Step 6 依赖公告回写（[用户裁定 2026-12-06：ruling 75]，车道 config-deps，2026-12-06）**：`cargo deny check advisories` 的失败项处理如下，复审日期统一为 2027-01-15（cutover 2027-01-29 之前）。① hickory-resolver 升到 0.26.4（稳定版；RUSTSEC-2026-0118 对 >= 0.26.0-beta.1 不受影响，RUSTSEC-2026-0119 在 >= 0.26.1 修复）；0.26 在 Apple 目标上不再提供 `parse_resolv_conf`，K8s 发现改由 `resolv-conf` crate 自行读取 `resolv.conf`（`infra-http/src/k8s.rs::resolver_config`），TXT 解析改读 `Lookup::answers()` 中的 `RData::TXT`。② `im` 及其传递依赖 `bitmaps`、`sized-chunks` 的公告（RUSTSEC-2026-0248、2023-0126、2026-0247、2026-0251、2026-0255）按 deny.toml 写明的理由暂时忽略，替换见 Task 34。③ RUSTSEC-2023-0071（Marvin）续期：公告已标 rsa >= 0.10.0 修复且 0.10.0 已发布，但 bergshamra-keys 与 sqlx-mysql 仍带 rsa 0.9.10、kryptering 0.7.0 钉 0.10.0-rc.19，换版本不由我们完成；复审时发现 `util/jws.rs::sign_compact` 的 RS256 走未盲化的 `Signer::try_sign`，已改为 `RandomizedSigner::try_sign_with_rng`。待 bergshamra 跟进 kryptering 0.8 后把 util、infra-identity、infra-cloud-auth、test-suite 升到 rsa 0.10。④ RUSTSEC-2026-0387（crypto-bigint 0.5.5）续期：p256 0.14.0 已是稳定版，剩余暴露由我们升级 util、infra-cloud-auth、test-suite 的 p256 0.13 到 0.14 消除（rand_core 0.10 栈），在此之前保留豁免。③④ 的升级是后续任务，不在本车道内。Cargo.lock 由协调方在编译槽刷新。
+
+### Task 34: 以 `imbl` 替换 `im`（配置快照的组织映射）
+
+**来源：** [用户裁定 2026-12-06：ruling 75]；deny.toml 中 RUSTSEC-2026-0248、2023-0126、2026-0247、2026-0251、2026-0255 的忽略项以本任务为退出条件。
+
+**Files:** Modify: 根 `Cargo.toml`（`im = "15.1"` 换成 `imbl` 当日最新稳定版）、`crates/app/Cargo.toml`、`crates/app/src/config/snapshot.rs`（`orgs`、`org_catalogs`）、`crates/app/src/config/reloader.rs`（`OrgCatalogs` 与组织映射的构建）、`deny.toml`（删除上述五条忽略）。
+
+- [x] **Step 1:** 用 `imbl::HashMap` 原样替换 `im::HashMap`（只用到 HashMap，无 OrdSet、OrdMap、Vector），确认 `imbl` 及其传递依赖（`imbl-sized-chunks`、`bitmaps` 的替代）在 advisory-db 中无公告。
+  - 车道 imbl-swap 回写（2026-12-06，只写代码，未运行 cargo）：根 `Cargo.toml` 改为 `imbl = "7.0.2"`（crates.io API 2026-12-06 读取：max_stable_version = newest_version = 7.0.2，发布于 2026-09-09，未撤回，rust_version 1.85，低于工作区 1.98）；`crates/app/Cargo.toml` 改为 `imbl.workspace = true`；`snapshot.rs` 的 `orgs`、`org_catalogs` 与 `reloader.rs` 的组织映射构建、`OrgCatalogs` 改为 `imbl::HashMap`（`imbl::HashMap<K, V>` 是 `GenericHashMap<K, V, RandomState, DefaultSharedPtr>` 的别名，用到的 `new`、`get`、`insert`、`remove`、`values`、`clone`、`collect` 均在）。imbl 7.0.2 的普通依赖：archery ^1.2.1、equivalent ^1.0.2、imbl-sized-chunks ^0.2.0、rand_core ^0.9、rand_xoshiro ^0.7、wide ^0.7；不再依赖 `bitmaps` 与 `sized-chunks`。公告核对（rustsec.org，2026-12-06）：imbl、archery、wide、safe_arch 无公告页；imbl-sized-chunks 有 RUSTSEC-2026-0292（`Chunk`/`InlineArray` 删除方法在元素 Drop panic 时二次释放），受影响 < 0.2.0、0.2.0 修复，imbl 7.0.2 要求 ^0.2.0，因此不受影响。许可证：imbl MPL-2.0+、archery MIT、wide 与 safe_arch Zlib OR Apache-2.0 OR MIT，均在 deny.toml 允许列表内。`deny.toml` 已删除五条 im 系忽略项。Cargo.lock 由协调方在编译槽刷新（会新增 imbl、imbl-sized-chunks、archery、wide、safe_arch、rand_xoshiro 0.7，移除仅由 im 引入的 im、bitmaps、sized-chunks、rand_xoshiro 0.6.0；equivalent、rand_core 0.9.5、bytemuck 已在锁文件中）。
+- [ ] **Step 2:** 现有快照与重载用例不改即通过：`cargo test --release --test test_suite app::config`；`cargo deny check advisories` 在删掉五条忽略后退出码 0。
+- [ ] **Step 3: Commit**：`chore(deps): replace im with imbl for the config snapshot maps`。
+
+### Task 35: 移除预发布 `rsa 0.10.0-rc.19`（bergshamra 跟进 kryptering 0.8 之后）
+
+**来源：** [协调方按推荐裁定 2026-12-06：ruling 109]（re-audit 2026-12-06b N8 / C4）；adr_034 "2026-12-06 预发布依赖的限期例外"段；deny.toml `[bans].skip` 的 `rsa@0.10.0-rc.19` 与 `crypto-bigint@0.7.10` 两条以本任务为退出条件。复审日期 2027-01-15。
+
+**前置条件：** bergshamra 发布依赖 `kryptering 0.8`（rsa ^0.10，正式版 0.10.0 已于 2026-11-08 发布）的正式版。复审日仍未发布时，不在本任务内自行改 vendor 副本：按 adr_034 的替代路径另写 ADR，或由用户在否决例外时决定更换 SAML XML 签名引擎。
+
+**Files:** Modify: 根 `Cargo.toml`（`bergshamra-*` 精确版本）、vendor 目录（重新 `cargo vendor`）、`deny.toml`（删除上述两条 skip；rsa 统一到 0.10 后同时删除 RUSTSEC-2023-0071 的忽略项）、`crates/util`、`crates/infra-identity`、`crates/infra-cloud-auth` 与 `tests/test_suite` 的 `Cargo.toml`（rsa 0.9 升 0.10，按 Task 33 Step 6 依赖公告回写 ③）、`docs/adrs/adr_034_saml_pure_rust_xml_signature.md`（记录移除）。
+
+- [ ] **Step 1:** 在复审日（2027-01-15）或更早核对 crates.io：bergshamra 是否已发布依赖 kryptering 0.8 的版本；未发布则只在 adr_034 记录复审结果与下一复审日，本任务保持未开始。
+- [ ] **Step 2:** 已发布时升级 bergshamra 并重新 vendor，确认 `Cargo.lock` 中不再有任何预发布版本（`rsa`、`crypto-bigint` 等），rsa 只剩 0.10 正式版。
+- [ ] **Step 3:** 现有 SAML 验签与 JWS 用例不改即通过：`cargo test --release --test test_suite -- app::identity::sso infra_identity::saml util::jws`；`cargo deny check bans advisories` 在删掉两条 skip 与 RUSTSEC-2023-0071 忽略后退出码 0。
+- [ ] **Step 4: Commit**：`chore(deps): drop the pre-release rsa pinned through kryptering 0.7`。
 
 ---
 ## 设计 ↔ 计划对照表
@@ -1421,6 +1446,7 @@ CREATE TABLE invitations (
 | 路线图 P6、P7、P8、P10 各节、ADR 归属表与后台任务归属表（范围调整、live 验收、转出项） | 路线图回写 D1、D24 至 D29、D31、D41、E-T31-1 | 32（批 4） | P7 承接 `OauthGrantsRevoked` 与 `/sso/cli/*`；P8 承接 outbox 延迟投递、邀请创建与限流、告警投递；P10 承接 `AdminAuth` 头名称、key 更新门控、`utoipa` |
 | E-T32-1（域名认领按 id 寻址、`admin_only` 例外、`jwks/refresh` 本实例、告警类型、A.2 状态口径、三项未交付） | 设计与路线图已回写，三项未交付项如实登记 | 32（批 3、批 4） | — |
 | §15 SAML 风险（adr_034 改写为年轻、单维护者的纯 Rust 引擎；原 C 依赖风险已消除） | 入口条件、版本门（`Cargo.lock` 钉死与 vendor、`cargo audit`、`cargo deny`）、攻击套件进 CI、xmlsec1 交叉验证作业 | 21 | 镜像 CVE 扫描 P11 |
+| §15 依赖公告（[用户裁定 2026-12-06：ruling 75]） | hickory 0.26.4 与调用点适配；`im` 忽略加理由与替换任务；Marvin 与 crypto-bigint 豁免复审续期（deny.toml、adr_034 复审记录） | 33（Step 6 回写）、34 | rsa 0.10 / p256 0.14 升级待后续任务 |
 | A.2-g24（50 行） | 47 行（31 行 Task 28，16 行 Task 29，全部经 Task 31 接入 server） | 28、29、31、32（批 2、批 3） | `/sso/cli/*` 3 行 P7（D29）；47 行已验收，涉及真实 IdP 的行另记 Keycloak live 欠账（E-LIVE-1） |
 | A.2-g25（6 行） | 5 行已验收（2 行 Task 28，3 行 Task 29），`/invitation/new` 保持"实现中" | 27、28、29、31、32（批 2、批 3） | 邀请创建路由在 P8 邮件通道前不暴露，`/invitation/new` 随 P8 验收 |
 | A.2-g49 `/health/license` | `GET /admin/v1/license`（D36） | 29、32（批 3） | 其余 `/health*` 按 P1 D24；已回写 A.2 状态为已验收 |
@@ -1474,6 +1500,7 @@ CREATE TABLE invitations (
 | Task 31 | §8.12、§8.16、§8.21.3、§4.1（role）；预检 R-16；E-T21-5、E-T31-1（设计回写见 Task 32 批 3） |
 | Task 32 | §14、路线图"ADR 归属"、附录 A 状态；批 1 已回写 §8.21.4、§8.21.5、§8.21.8、§8.23.23、A.3.7 三行；批 2 已回写 §8.21.4、§8.21.5、§8.21.7、§8.21.10、§8.21.14、§8.23.23、A.2-g24、A.2-g25 与 A.3.7 的 OIDC、SAML 两行；批 3 已回写 §8.21.2、§8.21.4（证书到期已接线）、§8.21.13、§8.21.14（管理面）、§8.23.23、§8.12、§8.16、A.2-g24、g25、g49、A.3.3.1 D-P4、A.3.7、A.3.12；批 4 已写入 `adr_033` 并回写 §14、§8.17.3、§8.17.4、§8.17.6 至 §8.17.13、§8.17.15、§9、§6.1、§5.2、A.3.8 与路线图 P6、P7、P8、P10、ADR 归属表、后台任务归属表；E-T32-1 |
 | Task 33 | §3、§11、§5.2、§8.17.11 CI；预检 R-9、R-10 |
+| Task 34 | §15 依赖公告（[用户裁定 2026-12-06：ruling 75]，deny.toml 的 `im` 系忽略项的退出条件） |
 
 ## 审查结论
 
@@ -1596,3 +1623,13 @@ CREATE TABLE invitations (
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（ruling 109，docs-writeback lane，2026-12-06）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.21.4 SAML 2.0 库选择（adr_034）：`kryptering 0.7.0` 经 `bergshamra =0.11.1` 精确钉入预发布 `rsa =0.10.0-rc.19`，作为有日期的例外保留，复审 2027-01-15，bergshamra 改用 kryptering 0.8 时移除（[协调方按推荐裁定 2026-12-06：ruling 109]） | Task 35（新增）；adr_034 "2026-12-06 预发布依赖的限期例外"段；deny.toml `[bans].skip` 的 `rsa@0.10.0-rc.19` 理由写明复审日与 ruling 109 | 例外已登记；Task 35 未开始（等待上游） |
+
+### 双向审查结论（ruling 109 补行）
+
+**核对范围**：设计 §8.21.4 SAML 库选择（经 adr_034）、adr_034 新增段、deny.toml `[bans].skip` 两条、ruling 101 与 ruling 75 的相关回写（Task 33 Step 6 ③）；本计划 Task 35。**正向**：ruling 109 的例外、复审日、移除条件与退路各在 adr_034、deny.toml 与 Task 35 中落地。**反向**：Task 35 的每个改动文件都追溯到本行，无超范围项。**不匹配清单**：设计正文未出现 `rc.19`，例外只记在 adr_034 与 deny.toml，设计不需要改动（ruling 109 不改变设计语义）。

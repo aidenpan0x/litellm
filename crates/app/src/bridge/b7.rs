@@ -1,5 +1,5 @@
 //! B7: text completion → chat / messages / responses (§7.5.3). Also the source-neutral dialog
-//! that B7–B10 read their requests into, and its three target emitters, each built from the
+//! that B7–B9 read their requests into, and its three target emitters, each built from the
 //! B1/B2 target pieces.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -144,7 +144,7 @@ pub(super) enum Reasoning {
     Off,
 }
 
-/// A request as B7–B10 read it, before it takes a target's shape.
+/// A request as B7–B9 read it, before it takes a target's shape.
 #[derive(Default)]
 pub(super) struct Dialog {
     pub(super) model: String,
@@ -532,7 +532,7 @@ pub(super) fn messages_request(
     };
     let reasoning_field = dialog.reasoning.as_ref().map_or("reasoning", |r| r.field);
     let requested = match dialog.reasoning {
-        Some(reasoning) => messages_thinking(reasoning, cx, rec)?,
+        Some(reasoning) => messages_thinking(reasoning, max_tokens, cx, rec)?,
         None => None,
     };
     let sampling = sendable_thinking(
@@ -583,9 +583,12 @@ pub(super) fn messages_request(
     })
 }
 
-/// A budget below Anthropic's minimum is raised to it (Lossy); a tier goes through the table.
+/// A budget below Anthropic's minimum is raised to it (Lossy); a tier goes through the table. A
+/// budget the client states at or above `max_tokens` is refused with the limit named, never
+/// lowered (ruling 125).
 fn messages_thinking(
     reasoning: Named<Reasoning>,
+    max_tokens: u64,
     cx: &BridgeCx<'_>,
     rec: &mut Recorder,
 ) -> Result<Option<messages::ThinkingConfig>, BridgeError> {
@@ -597,6 +600,13 @@ fn messages_thinking(
         Reasoning::Budget(_) if !cx.target_model_caps.reasoning => {
             rec.unsupported(field)?;
             Ok(None)
+        }
+        Reasoning::Budget(budget) if budget >= max_tokens => {
+            Err(BridgeError::ThinkingBudgetNotBelowOutputCap {
+                field: field.to_owned(),
+                budget,
+                max_tokens,
+            })
         }
         Reasoning::Budget(budget) => {
             match budget < MIN_THINKING_BUDGET {
@@ -1228,7 +1238,7 @@ pub(super) struct ReplyChoice {
 
 /// An upstream response in the form every source protocol is rendered from. Reasoning
 /// signatures and encrypted contents are reported and not carried (§7.5.3: they only replay to
-/// the provider that issued them, and no source of B6 to B10 can hold them).
+/// the provider that issued them, and no source of B6 to B9 can hold them).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Reply {
     pub(super) id: String,
@@ -2759,7 +2769,7 @@ impl Reader for ResponsesReader {
     }
 }
 
-/// A source that has one output, as B6, B9 and B10 answer: a second choice cannot be carried.
+/// A source that has one output, as B6 and B9 answer: a second choice cannot be carried.
 pub(super) fn only_choice(
     choices: Vec<ReplyChoice>,
     rec: &mut Recorder,

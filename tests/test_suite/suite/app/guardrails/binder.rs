@@ -29,7 +29,6 @@ use litellm_app::inference::ResponseBody;
 use litellm_app::plugins::PluginRejection;
 use litellm_app::policy::{DraftCache, PolicyResolver, SnapshotPolicySource};
 use litellm_domain::admission::models::ModelGroupKind;
-use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{DriverFailure, GuardrailStatus};
 use litellm_domain::guardrails::input::RequestFacts;
@@ -48,9 +47,9 @@ use litellm_ports::clock::Clock;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::egress::{Egress, EgressError, EgressProvider};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, GuardrailVerdict, GuardrailVerdictWriter, Metering,
-    ModeSet, ModelCallError, ModelCallReply, ModelCallRequest, PolicySource, ResolvedGuardrail,
-    RoutePins, VerdictWriteError,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, GuardrailVerdict,
+    GuardrailVerdictWriter, Metering, ModeSet, ModelCallError, ModelCallReply, ModelCallRequest,
+    PolicySource, ResolvedGuardrail, RoutePins, Unmetered, VerdictWriteError,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::telemetry::{DeliveryOutcome, NoopServiceMetrics, ServiceMetrics};
@@ -63,6 +62,7 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 use url::Url;
 
+use super::OUTPUT_CHARS_PER_TOKEN;
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::attached::call;
 use crate::app::inference::rig::{
@@ -96,6 +96,10 @@ impl GuardrailDriver for RouteDriver {
             route: true,
             ..Capabilities::default()
         }
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(
@@ -291,6 +295,7 @@ fn wire_policies(
         policies,
         Arc::new(AnyDriver),
         Arc::new(OsRandom),
+        Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(rig.pools())),
     );
     let pins = Arc::new(RedisRoutePins::new(
         rig.stack.client.clone(),
@@ -686,8 +691,8 @@ impl GuardrailDriver for JudgeDriver {
         Capabilities::default()
     }
 
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        Some(Metering {
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Metered(Metering {
             provider: "bedrock".to_owned(),
             model: "bedrock/guardrails".to_owned(),
             units: Vec::new(),
@@ -777,7 +782,7 @@ async fn a_guardrail_model_call_is_billed_to_the_caller_and_not_guardrailed_agai
         models.connect(&rig.svc);
         wire(&rig, registry, models);
         rig.attached
-            .delegate(Arc::new(GuardrailAttached::new(GUARDRAIL_OUTPUT_CHARS_PER_TOKEN)));
+            .delegate(Arc::new(GuardrailAttached::new(OUTPUT_CHARS_PER_TOKEN)));
 
         let (request, outcome) = call(&rig, body("home-judged", "hi", None)).await;
         assert!(reached_upstream(&outcome), "{outcome:?}");
@@ -831,6 +836,10 @@ impl GuardrailDriver for FactsProbe {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(
@@ -944,6 +953,10 @@ impl GuardrailDriver for FactsDriver {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(
@@ -1381,6 +1394,10 @@ impl GuardrailDriver for VaultProbe {
         true
     }
 
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
+    }
+
     fn check<'a>(
         &'a self,
         cx: &'a GuardrailCx<'a>,
@@ -1534,6 +1551,10 @@ impl GuardrailDriver for TranscriptProbe {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(
@@ -1793,8 +1814,8 @@ impl GuardrailDriver for PaidProbe {
         Capabilities::default()
     }
 
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        Some(Metering {
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Metered(Metering {
             provider: "paid".to_owned(),
             model: "check".to_owned(),
             units: Vec::new(),
@@ -1866,6 +1887,10 @@ impl GuardrailDriver for ResponseProbe {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::InProcess)
     }
 
     fn check<'a>(
@@ -2339,6 +2364,52 @@ async fn a_refusal_for_a_principal_without_guardrails_keeps_its_body() {
             .await
             .expect("no guardrail applies, so the body is kept");
         assert!(kept.contains("RAWSECRET-4711"), "{kept}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_request_asking_for_the_guardrail_response_gets_names_and_verdicts_only() {
+    bounded(async {
+        let mut rig = Rig::open("binder_guardrail_report", Setup::default()).await;
+        let group = rig
+            .group("report", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        install(
+            &mut rig,
+            &[Probe {
+                on: group,
+                name: "report_probe",
+                target: group,
+                marker: Some("never-sent"),
+                priority: 0,
+            }],
+        )
+        .await;
+        let report = |body: &ResponseBody<litellm_app::inference::ChatEndpoint>| {
+            let ResponseBody::Complete(response) = body else {
+                panic!("a complete response was expected");
+            };
+            serde_json::to_value(response).unwrap()["guardrail_information"].clone()
+        };
+
+        let mut asked = body("report", "hi", None);
+        asked["litellm"]["include_guardrail_response"] = json!(true);
+        let served = rig.call(asked, &[]).await.unwrap();
+        assert_eq!(
+            report(&served.body),
+            json!([{ "guardrail": "report_probe", "verdict": "pass" }])
+        );
+
+        let plain = rig.call(body("report", "hi", None), &[]).await.unwrap();
+        assert_eq!(
+            report(&plain.body),
+            Value::Null,
+            "a request that does not ask gets no report"
+        );
         rig.close().await;
     })
     .await;

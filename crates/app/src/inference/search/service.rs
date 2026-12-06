@@ -8,8 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
+use litellm_domain::admin::{VisibleScope, visible_scope};
 use litellm_domain::authz::{Action, AdminResource};
-use litellm_domain::ids::{CredentialId, EventId, GrantId, OrgId, SearchToolId};
+use litellm_domain::ids::{CredentialId, EventId, GrantId, OrgId, SearchToolId, TeamId};
 use litellm_domain::platform::search::{
     DEFAULT_MAX_FALLBACKS, FallbacksInvalid, ParamsInvalid, SearchToolAllowance,
     check_fallback_list, valid_name, valid_provider, validate_params,
@@ -25,7 +26,7 @@ use serde_json::{Map, Value};
 
 use super::grants;
 use crate::admin::tenancy::audit_entry;
-use crate::platform::{acting_user, actor_orgs, allowed};
+use crate::platform::{acting_user, allowed};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SearchToolError {
@@ -69,6 +70,30 @@ impl From<SearchRepoError> for SearchToolError {
     }
 }
 
+/// What a caller needs to name a search tool in a request, and nothing more: no credential, no
+/// settings, no fallbacks ([用户裁定 2026-12-06：ruling 86], design §8.23.26).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallableSearchTool {
+    pub id: SearchToolId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub provider: String,
+    /// The tool's public description (`search_tool_info`); it never names a secret.
+    pub info: Map<String, Value>,
+}
+
+impl CallableSearchTool {
+    fn of(tool: StoredSearchTool) -> CallableSearchTool {
+        CallableSearchTool {
+            id: tool.id,
+            owner_org: tool.owner_org,
+            name: tool.name,
+            provider: tool.provider,
+            info: tool.info,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateSearchTool {
     pub owner_org: Option<OrgId>,
@@ -92,6 +117,21 @@ fn org_scope(org: OrgId) -> AgentScope {
         org,
         team: None,
         project: None,
+    }
+}
+
+/// The organizations and teams of `actor`'s visible scope of search tools (`visible_scope`, the
+/// rules `authorize` applies); `None` is every tool (a platform reader). `list`, `list_callable`,
+/// `can_read` and `grants` all read it, so they cannot disagree.
+fn tool_reach(actor: &Actor) -> Option<(BTreeSet<OrgId>, BTreeSet<TeamId>)> {
+    match visible_scope(&actor.subject, AdminResource::SearchTools) {
+        VisibleScope::Platform => None,
+        VisibleScope::Orgs(orgs) => Some((orgs, BTreeSet::new())),
+        VisibleScope::Teams(teams) => Some((BTreeSet::new(), teams)),
+        VisibleScope::Scoped { orgs, teams, .. } => Some((orgs, teams)),
+        VisibleScope::Projects(_) | VisibleScope::Own { .. } | VisibleScope::Nothing => {
+            Some((BTreeSet::new(), BTreeSet::new()))
+        }
     }
 }
 
@@ -150,14 +190,14 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
         if tool.owner_org.is_some() {
             return Ok(false);
         }
-        for org in actor_orgs(actor) {
-            if allowed(actor, read, Some(org))
-                && self
-                    .repo
-                    .list_visible(org_scope(org))
-                    .await?
-                    .iter()
-                    .any(|visible| visible.id == tool.id)
+        let orgs = tool_reach(actor).map(|(orgs, _)| orgs).unwrap_or_default();
+        for org in orgs {
+            if self
+                .repo
+                .list_visible(org_scope(org))
+                .await?
+                .iter()
+                .any(|visible| visible.id == tool.id)
             {
                 return Ok(true);
             }
@@ -243,21 +283,50 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
         self.load(actor, id).await
     }
 
+    /// The tools of the organizations the caller reads, with every field. A team's reader lists
+    /// its tools through [`SearchToolService::list_callable`].
     pub async fn list(&self, actor: &Actor) -> Result<Vec<StoredSearchTool>, SearchToolError> {
-        let read = Action::Read(AdminResource::SearchTools);
-        if allowed(actor, read, None) {
+        let Some((orgs, _)) = tool_reach(actor) else {
             return Ok(self.repo.list_all().await?);
-        }
+        };
         let mut visible = BTreeMap::new();
-        for org in actor_orgs(actor) {
-            if !allowed(actor, read, Some(org)) {
-                continue;
-            }
+        for org in orgs {
             for tool in self.repo.list_visible(org_scope(org)).await? {
                 visible.insert(tool.id, tool);
             }
         }
         Ok(visible.into_values().collect())
+    }
+
+    /// The tools the caller can see, each with the fields needed to call it only
+    /// ([用户裁定 2026-12-06：ruling 86]): the rows of its visible scope (`visible_scope`, the same
+    /// rules `authorize` applies), so a team member lists what its team's organization owns or has
+    /// been granted, and nothing of another team or organization. A caller that reads no search
+    /// tool is `Forbidden`.
+    pub async fn list_callable(
+        &self,
+        actor: &Actor,
+    ) -> Result<Vec<CallableSearchTool>, SearchToolError> {
+        let Some((orgs, teams)) = tool_reach(actor) else {
+            let all = self.repo.list_all().await?;
+            return Ok(all.into_iter().map(CallableSearchTool::of).collect());
+        };
+        if orgs.is_empty() && teams.is_empty() {
+            return Err(SearchToolError::Forbidden);
+        }
+        let mut visible = BTreeMap::new();
+        for org in orgs {
+            for tool in self.repo.list_visible(org_scope(org)).await? {
+                visible.insert(tool.id, tool);
+            }
+        }
+        if !teams.is_empty() {
+            let teams: Vec<TeamId> = teams.into_iter().collect();
+            for tool in self.repo.list_visible_to_teams(&teams).await? {
+                visible.insert(tool.id, tool);
+            }
+        }
+        Ok(visible.into_values().map(CallableSearchTool::of).collect())
     }
 
     pub async fn update(
@@ -326,10 +395,7 @@ impl<R: SearchToolRepo, G: IdGen> SearchToolService<R, G> {
         if sees_all {
             return Ok(all);
         }
-        let own: Vec<OrgId> = actor_orgs(actor)
-            .into_iter()
-            .filter(|org| allowed(actor, read, Some(*org)))
-            .collect();
+        let own = tool_reach(actor).map(|(orgs, _)| orgs).unwrap_or_default();
         Ok(all
             .into_iter()
             .filter(|grant| own.contains(&grant.org))
@@ -380,6 +446,11 @@ pub trait SearchToolFlows: Send + Sync + 'static {
         &self,
         actor: &Actor,
     ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchToolError>> + Send;
+
+    fn list_callable(
+        &self,
+        actor: &Actor,
+    ) -> impl Future<Output = Result<Vec<CallableSearchTool>, SearchToolError>> + Send;
 
     fn update(
         &self,
@@ -442,6 +513,13 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchToolFlows for Search
         actor: &Actor,
     ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchToolError>> + Send {
         SearchToolService::list(self, actor)
+    }
+
+    fn list_callable(
+        &self,
+        actor: &Actor,
+    ) -> impl Future<Output = Result<Vec<CallableSearchTool>, SearchToolError>> + Send {
+        SearchToolService::list_callable(self, actor)
     }
 
     fn update(

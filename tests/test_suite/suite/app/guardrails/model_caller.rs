@@ -10,19 +10,20 @@ use futures_util::future::BoxFuture;
 use litellm_app::guardrails::billing::GuardrailAttached;
 use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_domain::admission::models::ModelGroupKind;
-use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::InlineImage;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::guardrail::{
-    Capabilities, DecideReply, EmbedReply, GuardrailCx, GuardrailDriver, ImageCallRequest,
-    Metering, ModeSet, ModelCallError, ModelCallReply, PredicateQuestion, ResolvedGuardrail,
+    Capabilities, DecideReply, DriverMetering, EmbedReply, GuardrailCx, GuardrailDriver,
+    ImageCallRequest, Metering, ModeSet, ModelCallError, ModelCallReply, PredicateQuestion,
+    ResolvedGuardrail,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_test_suite::tenant::{GroupPolicy, GuardrailFixture, InstanceSpec};
 
+use super::OUTPUT_CHARS_PER_TOKEN;
 use super::binder::{body, publish_all, reached_upstream, serving, wire};
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::attached::call;
@@ -66,8 +67,8 @@ impl GuardrailDriver for ModelProbe {
         Capabilities::default()
     }
 
-    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
-        Some(Metering {
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Metered(Metering {
             provider: "gateway".to_owned(),
             model: "model_call".to_owned(),
             units: Vec::new(),
@@ -204,9 +205,8 @@ async fn through_the_pipeline(case: &str, ask: Ask, tweak: impl FnOnce(&Rig)) ->
     let models = Arc::new(PipelineModels::default());
     models.connect(&rig.svc);
     wire(&rig, registry, models);
-    rig.attached.delegate(Arc::new(GuardrailAttached::new(
-        GUARDRAIL_OUTPUT_CHARS_PER_TOKEN,
-    )));
+    rig.attached
+        .delegate(Arc::new(GuardrailAttached::new(OUTPUT_CHARS_PER_TOKEN)));
     // The call runs under the request log context the HTTP edge would have made, so the model
     // caller's own calls are admitted inside it, as they are in production.
     let sink = Arc::new(LogRecords::default());

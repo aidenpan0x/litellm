@@ -25,7 +25,7 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::affinity::AffinityKey;
 use litellm_domain::router::continuity::{ContinuityOutcome, ContinuityPolicy, continuity_outcome};
 use litellm_domain::router::cooldown::AllowedFails;
-use litellm_domain::router::fallback::{FallbackPolicy, fallback_chain};
+use litellm_domain::router::fallback::{FallbackPolicy, budget_chain, fallback_chain};
 use litellm_domain::router::health::{Admission, admission};
 use litellm_domain::router::lar1::{Lar1Meta, Thresholds, target_type};
 use litellm_domain::router::policy::{AffinityPolicy, RoutingPolicy};
@@ -88,6 +88,11 @@ pub struct RouteRequest<'a> {
     pub protocol: Protocol,
     pub controls: &'a RoutingControls,
     pub continuity: Option<ContinuityDomain>,
+    /// The deployment that served the stored parent Response this request continues (§8.15,
+    /// appendix A.3.6 `responses_api_deployment`), read only after the parent passed its
+    /// visibility checks. It is tried first when it is a candidate of this group that passes
+    /// every filter, and otherwise ignored: it never widens the group or the continuity domain.
+    pub origin: Option<DeploymentId>,
     pub affinity: Option<AffinityKey>,
     pub estimated_tokens: u64,
     /// The request-wide budget that retries, fallbacks and continuity waits share.
@@ -374,6 +379,7 @@ impl Router {
             continuity: attempt.continuity.clone(),
             region: ctx.req.region.clone(),
             estimated_tokens: ctx.req.estimated_tokens,
+            origin_target: ctx.req.origin,
             affinity_target: ctx.affinity_target,
             strategy: ctx.settings.routing.strategy,
             lar1_target: lar1_target(ctx),
@@ -421,6 +427,9 @@ impl Router {
         if probe && !self.take_probe(candidate, ctx.settings).await {
             attempt.lost_probe.insert(deployment);
             return Ok(None);
+        }
+        if ctx.req.origin == Some(deployment) {
+            tracing::debug!(%deployment, group = %ctx.req.group.group, "routed to the deployment of the parent response");
         }
         self.remember_affinity(ctx, deployment).await;
         Ok(Some(RouteDecision {
@@ -509,18 +518,28 @@ impl Router {
                 ..configured
             }
         };
-        fallback_chain(class, &policy)
+        let chain = fallback_chain(class, &policy)
             .into_iter()
             .map(|(_, target)| target)
-            .filter(|target| *target != from)
-            .filter_map(|target| match fallback_target(&snapshot, p, target, captured) {
-                Ok(resolved) => Some(resolved),
-                Err(reason) => {
-                    tracing::info!(from = %from, target = %target, ?reason, "fallback target skipped");
-                    None
-                }
-            })
-            .collect()
+            .collect();
+        authorized_targets(&snapshot, p, from, captured, chain)
+    }
+
+    /// The groups of `from`'s budget chain, in order, each one authorized for `p` again by the
+    /// rules of every fallback target (§6.3, design §8.3 `budget_fallbacks`, ruling 126). The
+    /// chain is the group's own; a request cannot add to it.
+    pub fn budget_fallback_targets(
+        &self,
+        p: &Principal,
+        from: ModelGroupId,
+        captured: Option<&str>,
+    ) -> Vec<ResolvedModel> {
+        let snapshot = self.snapshot.load();
+        let chain = find_group(&snapshot, p.org, from)
+            .and_then(|group| group.row.settings.as_ref())
+            .map(|settings| budget_chain(&settings.routing.fallbacks))
+            .unwrap_or_default();
+        authorized_targets(&snapshot, p, from, captured, chain)
     }
 
     /// The first enabled deployment of `group` that `p` may use, for an answer produced without
@@ -726,6 +745,28 @@ fn empty(
         all_rate_limited,
         now_ms,
     ))
+}
+
+/// The groups of `chain` other than `from` that `p` may use as fallbacks, in order; a target the
+/// caller may not use is skipped and traced.
+fn authorized_targets(
+    snapshot: &Snapshot,
+    p: &Principal,
+    from: ModelGroupId,
+    captured: Option<&str>,
+    chain: Vec<ModelGroupId>,
+) -> Vec<ResolvedModel> {
+    chain
+        .into_iter()
+        .filter(|target| *target != from)
+        .filter_map(|target| match fallback_target(snapshot, p, target, captured) {
+            Ok(resolved) => Some(resolved),
+            Err(reason) => {
+                tracing::info!(from = %from, target = %target, ?reason, "fallback target skipped");
+                None
+            }
+        })
+        .collect()
 }
 
 fn fallback_target(

@@ -218,6 +218,10 @@ pub enum PolicyError {
     ExtraEndpointUnpriced(EndpointFamily),
     #[error("params_remove entries must not be empty")]
     EmptyParam,
+    #[error("realtime_transcription_models entries must be non-empty names without surrounding spaces")]
+    TranscriptionModelName,
+    #[error("realtime transcription model `{0}` has no price")]
+    TranscriptionModelUnpriced(String),
     #[error(
         "upstream_model must contain `{CAPTURE_PLACEHOLDER}` exactly once in a wildcard group and never in an exact one"
     )]
@@ -230,6 +234,10 @@ pub enum PolicyError {
     CallSecondsWithoutWebrtc,
     #[error("agent_max_cost must be greater than zero")]
     AgentMaxCost,
+    #[error("a video deployment must declare failed_job_billing (charged or free)")]
+    FailedJobBillingUndeclared,
+    #[error("failed_job_billing must be charged or free")]
+    FailedJobBillingValue,
     #[error("lar1 thresholds must satisfy 0 < low < medium < high < 1")]
     Lar1Thresholds,
 }
@@ -478,9 +486,13 @@ pub struct DeploymentParams {
     pub conversation_store: bool,
     /// Session cap on response output tokens (§8.18.5.3).
     pub max_response_output_tokens: Option<NonZeroU32>,
+    /// The input transcription models a realtime session may name (§8.18.5.5, ruling 132). Each
+    /// one is priced from its own catalog entry; a session that names another is refused.
+    pub realtime_transcription_models: BTreeSet<String>,
     /// Upper bound on the cost of one agent interaction.
     pub agent_max_cost: Option<Decimal>,
-    /// How a failed asynchronous job is settled; a video deployment must declare it.
+    /// How a failed asynchronous job is settled; a video deployment must declare it
+    /// (`check_failed_job_billing`).
     pub failed_job_billing: Option<FailedJobBilling>,
     /// The deployment's own say in tag routing (§8.24.8).
     pub tag_routing: DeploymentTagRouting,
@@ -516,6 +528,35 @@ pub fn check_extra_endpoints(
         })
 }
 
+/// Every realtime transcription model of `params` must be priced (ruling 132, ruling 71): `priced`
+/// says whether the catalog or an override prices the model's transcription.
+pub fn check_transcription_models(
+    params: &DeploymentParams,
+    priced: &dyn Fn(&str) -> bool,
+) -> Result<(), PolicyError> {
+    params
+        .realtime_transcription_models
+        .iter()
+        .find(|model| !priced(model))
+        .map_or(Ok(()), |model| {
+            Err(PolicyError::TranscriptionModelUnpriced(model.clone()))
+        })
+}
+
+/// A video deployment must declare how a failed job is billed; there is no default (user ruling
+/// 76, §8.18.3 D). `serves_video` says whether the deployment is one: its model is priced for
+/// video seconds, or it is a wildcard deployment whose adapter serves video jobs.
+pub fn check_failed_job_billing(
+    params: &DeploymentParams,
+    serves_video: bool,
+) -> Result<(), PolicyError> {
+    if serves_video && params.failed_job_billing.is_none() {
+        Err(PolicyError::FailedJobBillingUndeclared)
+    } else {
+        Ok(())
+    }
+}
+
 /// Settlement of an async job whose upstream run failed (§8.18.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -537,6 +578,13 @@ impl DeploymentParams {
         }
         if self.params_remove.iter().any(String::is_empty) {
             return Err(PolicyError::EmptyParam);
+        }
+        if self
+            .realtime_transcription_models
+            .iter()
+            .any(|model| model.trim().is_empty() || model.trim() != model)
+        {
+            return Err(PolicyError::TranscriptionModelName);
         }
         if self.extra_endpoints.contains(&EndpointFamily::Provisioned) {
             return Err(PolicyError::ExtraEndpoint);

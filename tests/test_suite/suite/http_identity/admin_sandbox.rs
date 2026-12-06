@@ -11,6 +11,7 @@ use litellm_api_http::admin::extract::{AdminAuthority, AdminCaller};
 use litellm_api_http::admin::sandbox;
 use litellm_app::UlidGen;
 use litellm_app::sandbox::SandboxProfileService;
+use litellm_app::sandbox::session::DEFAULT_SESSION_TTL;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{OrgId, UserId};
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
@@ -53,7 +54,11 @@ pub(super) fn routes<Au: AdminAuthority>(
     auth: Au,
     edge: litellm_api_http::session::PublicEdge,
 ) -> axum::Router {
-    let service = SandboxProfileService::new(PgSandboxProfileRepo::new(&base.pools), UlidGen);
+    let service = SandboxProfileService::new(
+        PgSandboxProfileRepo::new(&base.pools),
+        UlidGen,
+        DEFAULT_SESSION_TTL,
+    );
     sandbox::router(auth, Arc::new(service), edge)
 }
 
@@ -67,7 +72,8 @@ fn router(user: Ulid, grant: RoleGrant, pools: &PgPools) -> axum::Router {
         },
         audit_id: "test".to_owned(),
     };
-    let service = SandboxProfileService::new(PgSandboxProfileRepo::new(pools), UlidGen);
+    let service =
+        SandboxProfileService::new(PgSandboxProfileRepo::new(pools), UlidGen, DEFAULT_SESSION_TTL);
     sandbox::router(Fixed(actor), Arc::new(service), edge(&[], false, None))
 }
 
@@ -132,6 +138,7 @@ fn profile_body(name: &str) -> Value {
         "egress_policy": {"mode": "allowlist", "targets": [{"host": "api.example.com", "port": 443}]},
         "allowed_harnesses": ["claude_code", "codex"],
         "price_per_second": "0.001",
+        "price_per_session": "0",
     })
 }
 
@@ -164,7 +171,8 @@ async fn profiles_are_registered_granted_derived_and_shown() {
         assert_eq!(created["owner_org_id"], Value::Null);
         assert_eq!(created["cpu"], "4");
         assert_eq!(created["price_per_second"], "0.001");
-        assert_eq!(created["price_per_session"], Value::Null);
+        assert_eq!(created["price_per_session"], "0");
+        assert!(created.get("price_unstated").is_none(), "no row is unpriced (ruling 121)");
         assert_eq!(created["allowed_harnesses"], json!(["claude_code", "codex"]));
         assert_eq!(created["version"], 1);
 
@@ -187,19 +195,21 @@ async fn profiles_are_registered_granted_derived_and_shown() {
         assert_eq!(listed["items"].as_array().unwrap().len(), 1);
 
         let loose = Req::post("/admin/v1/sandbox-profiles")
-            .json(&json!({"name": "loose", "owner_org_id": org, "parent_profile_id": id, "cpu": 8}))
+            .json(&json!({"name": "loose", "owner_org_id": org, "parent_profile_id": id, "cpu": 8,
+                          "price_per_second": "0.001", "price_per_session": "0"}))
             .send(&env.admin)
             .await;
         assert_eq!(loose.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(code_of(loose).await, "not_tightening");
         let backend_swap = Req::post("/admin/v1/sandbox-profiles")
-            .json(&json!({"name": "swap", "owner_org_id": org, "parent_profile_id": id, "backend": "docker"}))
+            .json(&json!({"name": "swap", "owner_org_id": org, "parent_profile_id": id, "backend": "docker",
+                          "price_per_second": "0.001", "price_per_session": "0"}))
             .send(&env.admin)
             .await;
         assert_eq!(backend_swap.status(), StatusCode::BAD_REQUEST);
         let derived = Req::post("/admin/v1/sandbox-profiles")
             .json(&json!({"name": "tight", "owner_org_id": org, "parent_profile_id": id, "cpu": 2,
-                          "allowed_harnesses": ["codex"]}))
+                          "allowed_harnesses": ["codex"], "price_per_second": "0.001", "price_per_session": "0"}))
             .send(&env.admin)
             .await;
         assert_eq!(derived.status(), StatusCode::CREATED);
@@ -263,17 +273,122 @@ async fn a_profile_put_needs_if_match_and_shows_the_new_settings() {
 
         let invalid = Req::post("/admin/v1/sandbox-profiles")
             .json(&json!({"name": "bad", "backend": "kubernetes", "image": "ubuntu:latest",
-                          "max_session_seconds": 10, "max_turn_seconds": 5}))
+                          "max_session_seconds": 10, "max_turn_seconds": 5,
+                          "price_per_second": "0", "price_per_session": "0"}))
             .send(&env.platform)
             .await;
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
         let metadata = Req::post("/admin/v1/sandbox-profiles")
             .json(&json!({"name": "meta", "backend": "e2b", "max_session_seconds": 10, "max_turn_seconds": 5,
-                          "egress_policy": {"mode": "allowlist", "targets": [{"host": "169.254.169.254", "port": 80}]}}))
+                          "egress_policy": {"mode": "allowlist", "targets": [{"host": "169.254.169.254", "port": 80}]},
+                          "price_per_second": "0", "price_per_session": "0"}))
             .send(&env.platform)
             .await;
         assert_eq!(metadata.status(), StatusCode::BAD_REQUEST);
         assert_eq!(code_of(metadata).await, "invalid_profile");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_profile_whose_max_session_seconds_is_above_the_session_ttl_is_refused_with_400() {
+    bounded(async {
+        let env = env("sandbox_http_profile_ttl").await;
+        let mut body = profile_body("too-long");
+        body["max_session_seconds"] = json!(DEFAULT_SESSION_TTL.as_secs() + 1);
+
+        let refused = Req::post("/admin/v1/sandbox-profiles")
+            .json(&body)
+            .send(&env.platform)
+            .await;
+
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(code_of(refused).await, "invalid_profile");
+        body["max_session_seconds"] = json!(DEFAULT_SESSION_TTL.as_secs());
+        let at_ttl = Req::post("/admin/v1/sandbox-profiles")
+            .json(&body)
+            .send(&env.platform)
+            .await;
+        assert_eq!(at_ttl.status(), StatusCode::CREATED);
+        env.close().await;
+    })
+    .await;
+}
+
+async fn message_of(reply: axum::response::Response) -> String {
+    body_json(reply).await["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_profile_without_a_price_is_refused_naming_the_field_and_an_explicit_zero_is_free() {
+    bounded(async {
+        let env = env("sandbox_http_price_required").await;
+        for (field, missing) in [
+            ("price_per_second", None),
+            ("price_per_session", None),
+            ("price_per_session", Some(Value::Null)),
+        ] {
+            let mut body = profile_body("unpriced");
+            match missing {
+                None => {
+                    body.as_object_mut().unwrap().remove(field);
+                }
+                Some(null) => body[field] = null,
+            }
+            let refused = Req::post("/admin/v1/sandbox-profiles")
+                .json(&body)
+                .send(&env.platform)
+                .await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{field}");
+            assert!(message_of(refused).await.contains(field), "{field}");
+        }
+
+        let mut free = profile_body("free");
+        free["price_per_second"] = json!(0.0);
+        free["price_per_session"] = json!("0");
+        let created = Req::post("/admin/v1/sandbox-profiles")
+            .json(&free)
+            .send(&env.platform)
+            .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = body_json(created).await;
+        assert_eq!(created["price_per_second"], "0", "an explicit 0 is stored");
+        assert_eq!(created["price_per_session"], "0");
+        assert!(
+            created.get("price_unstated").is_none(),
+            "no row is unpriced (ruling 121)"
+        );
+        let id = created["id"].as_str().unwrap().to_owned();
+
+        let grant = Req::post(&format!("/admin/v1/sandbox-profiles/{id}/grants"))
+            .json(&json!({"kind": "org", "id": OrgId::new(env.ids.org)}))
+            .send(&env.platform)
+            .await;
+        assert_eq!(grant.status(), StatusCode::CREATED);
+        let derived = Req::post("/admin/v1/sandbox-profiles")
+            .json(
+                &json!({"name": "inherits", "owner_org_id": OrgId::new(env.ids.org),
+                          "parent_profile_id": id, "cpu": 2}),
+            )
+            .send(&env.admin)
+            .await;
+        assert_eq!(derived.status(), StatusCode::BAD_REQUEST);
+        assert!(message_of(derived).await.contains("price_per_second"));
+
+        let mut next = profile_body("ignored");
+        next.as_object_mut().unwrap().remove("name");
+        next.as_object_mut().unwrap().remove("price_per_second");
+        let put = Req::new(Method::PUT, &format!("/admin/v1/sandbox-profiles/{id}"))
+            .header("if-match", "1")
+            .json(&next)
+            .send(&env.platform)
+            .await;
+        assert_eq!(put.status(), StatusCode::BAD_REQUEST);
+        assert!(message_of(put).await.contains("price_per_second"));
         env.close().await;
     })
     .await;

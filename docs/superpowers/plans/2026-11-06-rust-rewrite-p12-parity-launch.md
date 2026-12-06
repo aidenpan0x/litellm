@@ -275,6 +275,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [x] **Step 3: 实现** `source_tip`、`artifact_only_diff`（经 `git` 命令，沿用 `xtask::repo` 的调用方式）、`evaluate` 与 CLI。报告以 JSON 写 `--out`，同时向 stdout 打印 `rule row detail` 行。
 - [x] **Step 4: 运行确认通过**。
 - [x] **Step 5: 提交** `feat(xtask): add xtask parity with rc and cutover profiles and the source tip rule`。
+- **实现期回写（2026-12-06，lane parity-s11，审计 P0-1）**：原实现把 §11 行一律抽成 `未开始`，`evaluate` 不读 evidence 就记 R2，`cutover` 永远不能通过，§11 evidence 的 test id 也从不校验。现为：§11 行的状态是 `RowStatus::FromEvidence`（没有状态格可解析成它）；台账无 evidence 时为 open（R2，`cutover` 阻塞、`rc` 只报告）；有 evidence 时按"已验收"走 `accepted_findings`，test id 须在有效运行中通过（R3）、在新鲜窗口内（R6），产物须有效（R3），`[ENT]` 行须有 `license_gate`（R10），evidence 不能凭文本使行通过；棘轮把基线台账有 evidence 的 §11 行视为已验收，丢掉全部 evidence 或任一 test id 即 R8。R9 新增 A.1 计数核对：抽取器读 A.1 序言"其中 N 个 provider 逐行列出"（缺此句即抽取失败），与 `A1:` 行数比较。用例：`parity::gate_rules::{s11_rows_need_evidence_like_any_other_row, s11_evidence_never_passes_a_row_by_its_text_alone, s11_drill_evidence_with_an_invalid_artifact_fails, enterprise_s11_row_needs_a_license_gate_evidence, s11_row_that_loses_its_evidence_or_a_test_fails_the_ratchet_and_gaining_evidence_does_not, s11_drill_evidence_removed_since_the_baseline_fails_the_ratchet, empty_ledger_on_the_real_design_reports_every_non_accepted_row_open, counts_check_flags_an_a1_row_count_that_differs_from_the_design_statement, real_design_and_ledger_pass_every_count_check}`、`parity::a1_stated_provider_count_is_read_from_the_design_and_a_section_without_it_is_an_error`。
 
 ### Task 6: 棘轮、waiver 作者校验与 cutover 基线
 
@@ -305,7 +306,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces:
   - `live::skip_opportunistic(test: &str, skip_log: &Path) -> Result<(), SupportError>`（**新增**，写 `<test>\tmissing: no opportunistic sample (adr_010 §2)`，不分模式。第一步用 codegraph 核对 P3 Task 35 是否已落地同义函数，已有则复用并不新增）。
-  - `strict_scan::Violation { pub path: PathBuf, pub line: usize, pub rule: ScanRule }`，`ScanRule { IgnoreAttribute, DirectEnvRead, DirectSkipFileWrite, LiveTestWithoutGate }`，`strict_scan::scan(root: &Path) -> Result<Vec<Violation>, XtaskError>`。规则：`tests/test_suite` 与 `xtask` 的 `.rs` 中出现 `#[ignore` 即违规。**任何** `env::var(` 或 `env::var_os(` 调用（不看参数，因此常量间接引用 `PG_ADMIN_VAR` 也被捕获）只允许出现在允许清单内：`tests/test_suite/src/{live.rs, env.rs, sdk.rs}`、`tests/test_suite/bin/bench_hot_account.rs`（约 688 行直接读 `PG_ADMIN_VAR`）、`xtask/src/db.rs`（约 175 行读 `PG_ADMIN_VAR`），其余命中由实现者逐处改为 `live::require` 或加入清单并注明理由，清单以常量形式在 `strict_scan.rs` 内给出。字面量 `skipped.tsv` 只允许出现在 `live.rs`（经 `evaluate` 与 `skip_log()` 写入是合法路径，直接打开该文件写入是违规）。名称含 `_live` 或位于名为 `live` 的模块中的测试函数，函数体内必须出现 `live::`（否则 `LiveTestWithoutGate`）。
+  - `strict_scan::Violation { pub path: PathBuf, pub line: usize, pub rule: ScanRule }`，`ScanRule { IgnoreAttribute, DirectEnvRead, DirectSkipFileWrite, LiveTestWithoutGate }`，`strict_scan::scan(root: &Path) -> Result<Vec<Violation>, XtaskError>`。规则：`tests/test_suite` 与 `xtask` 的 `.rs` 中出现 `#[ignore` 即违规。**任何** `env::var(` 或 `env::var_os(` 调用（不看参数，因此常量间接引用 `PG_ADMIN_VAR` 也被捕获）只允许出现在允许清单内：`tests/test_suite/src/{live.rs, env.rs, sdk.rs}`、`tests/test_suite/bin/bench_hot_account.rs`（约 688 行直接读 `PG_ADMIN_VAR`）、`xtask/src/db.rs`（约 175 行读 `PG_ADMIN_VAR`），其余命中由实现者逐处改为 `live::require` 或加入清单并注明理由，清单以常量形式在 `strict_scan.rs` 内给出。**（复审 2026-12-06b N19 回写）**：needle 加 `env::vars(`、`env::vars_os(`；`crates/` 也按 DirectEnvRead 扫描，只放行 `CRATE_ENV_READS` 所列文件（路径、行数、设计依据），同一文件的读取行数超过登记数时该文件每一处读取都报出。字面量 `skipped.tsv` 只允许出现在 `live.rs`（经 `evaluate` 与 `skip_log()` 写入是合法路径，直接打开该文件写入是违规）。名称含 `_live` 或位于名为 `live` 的模块中的测试函数，函数体内必须出现 `live::`（否则 `LiveTestWithoutGate`）。
   - **残余风险（如实记录）**：suite 里有 67 处 `return;`，无法逐个判定它是否是 live 缺依赖时的提前返回，本扫描不覆盖不带 `_live` 命名、也不在 `live` 模块里的提前返回。补偿：release 运行语义（缺依赖在 `live::*` 处失败）、`LiveTestWithoutGate`、评审时对 `return;` 的审查。
 
 - [x] **Step 1: 写失败测试**：`strict_scan::ignore_attribute_is_rejected`、`strict_scan::env_reads_through_a_constant_are_rejected_outside_the_allowlist`、`strict_scan::allowlisted_files_may_read_the_env`、`strict_scan::skipped_tsv_literal_outside_live_is_rejected`、`strict_scan::a_live_test_without_a_live_call_is_rejected`、`strict_scan::the_real_repository_has_zero_violations`、`harness::skip_opportunistic_writes_the_fixed_reason_in_every_mode`、`harness::record_mode_fails_like_release`（既有用例只覆盖 `Local` 与 `Release`，补 `Record`：缺依赖返回 `SupportError::MissingLiveDependency`）。
@@ -334,7 +335,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **实现期回写（release-gates，协调者裁定 2026-12-03）**：（a）DrillRecords 阶段读取 `docs/release/drills/<yyyy-mm-dd>.toml`（字段 `source_tip`、`environment`、`date`、`[[drills]] { case, artifact }`，文件名等于 `date`，`artifact` 须是仓库内已提交的文件，未知键拒绝，格式见 `docs/release/drills/README.md`）；`source_tip` 对 HEAD 无效（D10）的记录不覆盖任何用例；`docs/parity/required_drills.toml` 列出须被有效记录覆盖的用例（需一次性环境的三个演练：PG 故障切换、Redis 集群切换、Redis 全损）。缺覆盖在 `cutover` 下阻断、在 `rc` 下只报告；记录格式错误或 artifact 缺失在两档都失败。（b）Parity 与 LiveDebts 阶段把进行中的运行作为证据，起始时间与源码 tip 由门禁自己提供（`report.json` 要到 Report 阶段才写，之前读取它是缺陷）。（c）`xtask live-debts --list` 打印欠账清单。
 
 
-- [x] **Step 1: 写失败测试**：`release::extra_libtest_arguments_are_refused`、`release::two_test_invocations_are_refused`（`plan` 的结果只有一个 `StrictRun`）、`release::skipped_rows_other_than_the_opportunistic_reason_fail`、`release::an_ok_run_with_a_skipped_row_for_the_same_test_still_fails_parity`、`release::stale_skipped_file_is_removed_before_the_run`、`release::replay_scan_runs_in_every_profile`、`release::stages_run_in_the_documented_order`、`release::mode_variable_is_forced_to_release_for_children`、`release::cutover_precondition_fails_when_python_is_on_path`（测试在 `dist/test_suite/` 建一个含名为 `python3` 的可执行文件的目录并置于 `PATH`）、`release::rc_profile_does_not_require_python_free_path`。
+- [x] **Step 1: 写失败测试**：`release::extra_libtest_arguments_are_refused`、`release::two_test_invocations_are_refused`（`plan` 的结果只有一个 `StrictRun`）、`release::skipped_rows_other_than_the_opportunistic_reason_fail`、`release::an_ok_run_with_a_skipped_row_for_the_same_test_still_fails_parity`、`release::stale_skipped_file_is_removed_before_the_run`、`release::replay_scan_runs_in_every_profile`、`release::stages_run_in_the_documented_order`、`release::mode_variable_is_forced_to_release_for_children`、`release::cutover_precondition_fails_when_python_is_on_path`（已改名为 `xtask::release::cutover_precondition_fails_when_an_interpreter_is_on_the_path`）[closure-docs 2026-12-06，复审 2026-12-06c T15]（测试在 `dist/test_suite/` 建一个含名为 `python3` 的可执行文件的目录并置于 `PATH`）、`release::rc_profile_does_not_require_python_free_path`。
 - [x] **Step 2: 运行确认失败**。
 - [x] **Step 3: 实现** `plan`、`check_test_args`、`check_skipped`、`path_has_python` 与命令执行（`std::process::Command`，不经 shell）。
 - [x] **Step 4: 运行确认通过**。
@@ -768,6 +769,24 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [x] **Step 2: 实现测试**（只读注册表与设计抽取结果，不改生产代码），运行确认通过。无注册表访问器时登记给 P8，不新增生产 API 只为本测试。
 - [x] **Step 3: 提交** `test(app): check the 22 background jobs of appendix a3.10 one by one`。
 
+### Task 37b: PG 连接池的 RDS IAM 令牌认证与 DB 健康看门狗（[用户裁定 2026-12-06：ruling 92]）
+
+来源：附录 A.3.10"DB 健康看门狗、Prisma IAM token 刷新循环"行（审计 2026-12-06 D4）；契约写在设计 §8.13 回写（ruling 92）。参考 `litellm/proxy/db/prisma_client.py` 的 `_token_refresh_loop`（提前 180 s 刷新）与 `litellm/proxy/utils.py` 的 `_db_health_watchdog_loop`（30 s、5 s 探测超时、15 s 冷却、只读重建退避上限 600 s）。
+
+**Files:**
+- Modify: `crates/infra-cloud-auth/src/rds.rs`（`RdsTokenIssuer`）
+- Create: `crates/infra-postgres/src/pool_auth.rs`（`PgCredential`、`DbTokenSource`、刷新任务）、`crates/infra-postgres/src/pool_watchdog.rs`（`PoolWatchdog`）
+- Modify: `crates/infra-postgres/src/{pools,error,lib,jobs,listener,responses,snapshot}.rs`、`crates/server/src/{config,startup,p4_wiring}.rs`、`config/litellm.example.toml`
+- Test: `tests/test_suite/suite/infra_postgres/pools.rs`、`tests/test_suite/suite/infra_cloud_auth/rds.rs`、`tests/test_suite/suite/server/p3_wiring.rs`
+
+- [x] **Step 1: 令牌源与凭证**：`RdsTokenIssuer::issue(host, port, user)` 返回令牌与到期时刻；`PgCredential::{Url, RdsIam}`，`PgPools::connect_with` 每池签发一次，签发失败 `PoolError::IamToken`，不退回密码。
+- [x] **Step 2: 刷新**：池内任务在最早到期前 `refresh_before` 全部重签后 `set_connect_options`，已打开连接保留；失败记 ERROR 并按 `retry_interval` 重试；`LISTEN` 与任务锁会话每次建连取当前令牌。
+- [x] **Step 3: 看门狗**：`PoolWatchdog::check` 探测六个池，超时或连接类错误、主库会话只读时重建（冷却与加倍退避），server 监督循环 `db_watchdog` 写 ERROR 并发运维告警。
+- [x] **Step 4: 配置与启动**：`[postgres.rds_iam]`、`[postgres.watchdog]` 校验（退出码 2），解析后的 URL 经 `pools::check_iam_url`（无密码、TLS），`step = postgres`、`error_kind = postgres_rds_iam_invalid`（复审 2026-12-06b N14：原记在 `secrets_kek` 步骤下，已改正，用例断言 `step`）。
+- [x] **Step 5: 用例**（编译与运行由协调方在 slot 内执行）：过滤 `infra_postgres::pools`、`infra_cloud_auth::rds`、`server::p3_wiring::rds_iam_and_watchdog_rules`；真实 RDS 为 live 用例 `infra_postgres::pools::rds_iam_pools_connect_to_real_rds_with_a_signed_token`（欠账，登记归 live-debt-gate 通道）。
+- [x] **Step 6: 提交** `feat(postgres): RDS IAM token authentication of the pools and a DB health watchdog`。
+- [x] **Step 7（[协调方按推荐裁定 2026-12-06：ruling 105]）**：最后一个 `PgPools` 句柄丢弃时停止刷新任务（`StopOnDrop`），用例 `infra_postgres::pools::dropping_every_handle_of_a_pool_set_stops_its_token_refresh`。
+
 ### Task 38: 观测与告警基线
 
 **Files:**
@@ -792,7 +811,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Interfaces:**
 - Produces: runbook 章节与顺序。T-90 至 T-0 的准备：对等冻结、录制窗口、基准环境、演练。"新旧并行"只指上线窗口内的两件事：试用中的 Python 实例在窗口内停止，以及内部灰度期间的租户只在新系统使用（设计 §13 门禁 5）。数据迁移：无（D9）。新系统建组织、团队、模型、凭证与授权文件的方法按 P10、P11 交付的 CLI 与 Terraform provider，runbook 只引用其命令。`db init` 只在空库运行，Helm `db-init` Job 只首次安装运行，升级不运行 DDL。**不可回头点**：客户端切到新入口。其前的中止判据：`xtask release-gate --profile cutover` 任一阶段失败、预发演练失败、灰度期出现未决 operation 积压、G9 失败。其后的回滚只有 Rust 内三层（D8）。值守模式按 OD-8。切换后清理：不保留任何 Python LiteLLM 实例、镜像、部署配置与运维脚本（设计 §13"清理"），`cleanup-attestation.toml` 记录每个环境的核对日期与核对人，`xtask zero-python` 与镜像扫描（P11 Task 34 的 `xtask zero-python --image <tar>`，tar 来自 P11 的构建产物，不需要容器运行时）在报告里留证。
 - 权限与审计（Review Focus 6）：每个特权步骤写明执行角色（`platform_admin`、`billing_admin`、运维）与审计验证命令，master key 只作 break-glass，切换后轮换并记审计。runbook 里每条命令都以真实路径为准（`/health/live`、`/health/ready`、`/health/backlog`、`/health/drain`、`GET /admin/v1/billing-operations?state=uncertain`、`POST /admin/v1/billing-operations/{id}/resolve`）。
-- `release::Cutover { pub gates_green: bool, pub no_open_rows: bool, pub artifacts_valid: bool, pub replay_fresh: bool, pub bench_conforming: bool, pub drills_recorded: bool, pub live_debts_cleared: bool, pub python_free_path: bool, pub version_ga: bool, pub cleanup_attested: bool }`，由 `release-gate --profile cutover` 计算，go-live 清单里这些项直接引用其输出。
+- `release::Cutover { pub gates_green: bool, pub no_open_rows: bool, pub artifacts_valid: bool, pub replay_fresh: bool, pub bench_conforming: bool, pub drills_recorded: bool, pub live_debts_cleared: bool, pub python_free_path: bool, pub version_ga: bool, pub cleanup_attested: bool }`，由 `release-gate --profile cutover` 计算，go-live 清单里这些项直接引用其输出。**[用户裁定 2026-12-06：ruling 90]** `cleanup_attested` 已移出 `Cutover`（九项），清理核验改由切换后的 `release::post_cutover_check` 与 `xtask post-cutover-check` 承担；用例 `release::cutover_profile_fails_without_a_cleanup_attestation` 由 `xtask::release::cutover_state::cutover_conditions_do_not_include_the_cleanup_attestation` 与 `xtask::release::cutover_state::post_cutover_check_blocks_without_a_complete_cleanup_attestation` 取代。
 
 - [x] **Step 1: 写失败测试**：`release::cutover_profile_fails_while_any_row_is_open`、`release::cutover_profile_fails_without_a_cleanup_attestation`、`e2e::drills::rehearsal_privileged_steps_leave_audit_rows`（预发或本机 `ServerProcess` 上执行 runbook 中的特权步骤序列：建组织、签发 key、`resolve` 一个 uncertain，断言每步在 `audit_log` 有行，`audit_log` 表见 `scripts/schema.sql`）。
 - [x] **Step 2: 运行确认失败，实现 `Cutover` 与用例，运行确认通过**。
@@ -813,7 +832,7 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Files:**
 - Modify: `docs/release/cleanup-attestation.toml`、`docs/release/cutover-runbook.md`
 
-- [ ] **Step 1**：`cleanup-attestation.toml` 的记录形态：`[[environment]] name`、`checked_by`、`checked_at`、`python_instances = 0`、`python_images = 0`、`python_deploy_configs = 0`、`python_ops_scripts = 0`。`release-gate --profile cutover` 要求每个已知环境一条。
+- [ ] **Step 1**：`cleanup-attestation.toml` 的记录形态：`[[environment]] name`、`checked_by`、`checked_at`、`python_instances = 0`、`python_images = 0`、`python_deploy_configs = 0`、`python_ops_scripts = 0`。`release-gate --profile cutover` 要求每个已知环境一条。**[用户裁定 2026-12-06：ruling 90]** 改为 T-0 之后的 `xtask post-cutover-check` 要求每个已知环境一条，未通过即阻断上线收尾；不再是 `release-gate --profile cutover` 的条件。
 - [ ] **Step 2**：该任务在切换后执行，设计 §13 的"清理"是上线的收尾。切换前只交付文件骨架与检查。
 - [ ] **Step 3: 提交** `docs(release): add the post-cutover cleanup attestation`（骨架部分随 Task 39 提交，本任务只在切换后追加记录）。
 
@@ -827,8 +846,8 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - Consumes: P11 的 `xtask release-check`（断言 `litellm-client` 主版本等于 `crates/client/openapi/admin-v1.json` 路径前缀 `/admin/v<N>` 的 `N`，`0.y.z` 阶段视为通过并打印 OD-12 提示，P11 Task 12 与 42b 相关）。
 - Produces: GA 时 `litellm-client`、`litellm-cli` 与 server 同步为 `1.0.0`。`release-gate --profile cutover` 在 Preconditions 里要求 `release-check` 不再打印"0.y.z 预发布"提示，即版本已切换。
 
-- [ ] **Step 1: 写失败测试**：`release::cutover_precondition_fails_while_the_client_version_is_pre_1_0`、`release::cutover_precondition_passes_when_client_major_equals_the_admin_api_major`。
-- [ ] **Step 2: 运行确认失败，切换版本，运行确认通过**（过滤 `release::cutover_precondition`，`xtask release-check` 与 `xtask deps` 各运行一次）。版本切换在 `rc` 报告之后、`cutover` 之前完成，属于源码改动，故其后需要重新运行 `release-gate`（D10）。
+- [ ] **Step 1: 写失败测试**：`release::cutover_precondition_fails_while_the_client_version_is_pre_1_0`、`release::cutover_precondition_passes_when_client_major_equals_the_admin_api_major`。（两名不存在：主版本一致由 `xtask::release_check::the_client_major_must_equal_the_api_path_major_from_ga_on` 覆盖（`0.1.0` 报 `PreRelease`、`2.0.0` 对 `/admin/v1` 拒绝）；"客户端为 1.0 之前时 cutover 前置条件失败"没有用例，列给 lane closure-tests）[closure-docs 2026-12-06，复审 2026-12-06c T15]
+- [ ] **Step 2: 运行确认失败，切换版本，运行确认通过**（过滤 `release::cutover_precondition`，`xtask release-check` 与 `xtask deps` 各运行一次）。版本切换在 `rc` 报告之后、`cutover` 之前完成，属于源码改动，故其后需要重新运行 `release-gate`（D10）。**[用户裁定 2026-12-06：ruling 90]** 版本切换在冻结发布候选 tip 之前提交，该提交即发布候选 tip；基准、演练、预发演练与 cutover 门禁都在其上产生记录，源码 tip 有效性规则不变（用例 `xtask::release::records_on_the_bumped_rc_tip_stay_valid_and_records_from_before_the_bump_are_stale`）。
 - [ ] **Step 3: 提交** `chore(release): bump the client, cli and server to 1.0.0 for ga`。
 
 ### Task 40b: [运行] 登记册欠账清偿（用户已决定切换前必须补验，不接受"没装"作为不适用）
@@ -854,10 +873,10 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 回填的规则：每个任务只为**当前设计中状态已是"已验收"**的行写 evidence，其余行不写，由 `xtask parity` 报告为 open。evidence 的 test id 必须取自各阶段计划与代码里真实存在的用例，第一步先用 `xtask`（Task 4 的 `--list` 输出）核对存在性。
 
 ### Task 42a: 回填 A.1（215 个 provider 行）
-**Files:** `docs/parity/ledger.toml`。依据 P5 的 `provider_ledger.toml` 与各批 live 用例（`e2e::p5_<batch>_live::*`），一个家族一条 evidence，`kind = "replay"`（回放）加一条 `kind = "live"`（`fresh = "hours72"`，batch、fine-tune、video 族用 `days7`）。- [ ] **Step 1** 写 `parity::ledger_covers_every_a1_row_that_the_design_marks_accepted`；- [ ] **Step 2** 回填并运行；- [ ] **Step 3** 提交 `chore(parity): backfill the ledger for appendix a1`。
+**Files:** `docs/parity/ledger.toml`。依据 P5 的 `provider_ledger.toml` 与各批 live 用例（`e2e::p5_<batch>_live::*`），一个家族一条 evidence，`kind = "replay"`（回放）加一条 `kind = "live"`（`fresh = "hours72"`，batch、fine-tune、video 族用 `days7`）。- [ ] **Step 1** 写 `parity::ledger_covers_every_a1_row_that_the_design_marks_accepted`（不存在：同一规则由通用用例 `xtask::parity::accepted_row_without_evidence_fails` 断言，门禁对已验收而无 evidence 的行报 R3）[closure-docs 2026-12-06，复审 2026-12-06c T15]；- [ ] **Step 2** 回填并运行；- [ ] **Step 3** 提交 `chore(parity): backfill the ledger for appendix a1`。
 
 ### Task 42b: 回填 A.2 的 g01 至 g12
-**Files:** `docs/parity/ledger.toml`。覆盖 Chat、Responses 与 Realtime、Messages、Google 原生、Images 与 Audio 与 Video 与 OCR、Files 与 Batches 与 Fine-tuning、Vector stores、Assistants 与 Containers 与 Evals、Skills、utils、Passthrough、Claude Code 网关。P3、P4、P5 的验收用例，`p4_exit.rs` 中的具名用例（如 `responses_cache_returns_distinct_ids`）。- [ ] **Step 1** 测试 `parity::ledger_covers_every_a2_g01_to_g12_row_marked_accepted`；- [ ] **Step 2** 回填；- [ ] **Step 3** 提交 `chore(parity): backfill the ledger for appendix a2 g01 to g12`。
+**Files:** `docs/parity/ledger.toml`。覆盖 Chat、Responses 与 Realtime、Messages、Google 原生、Images 与 Audio 与 Video 与 OCR、Files 与 Batches 与 Fine-tuning、Vector stores、Assistants 与 Containers 与 Evals、Skills、utils、Passthrough、Claude Code 网关。P3、P4、P5 的验收用例，`p4_exit.rs` 中的具名用例（如 `responses_cache_returns_distinct_ids`）。- [ ] **Step 1** 测试 `parity::ledger_covers_every_a2_g01_to_g12_row_marked_accepted`（不存在：同一规则由通用用例 `xtask::parity::accepted_row_without_evidence_fails` 断言，门禁对已验收而无 evidence 的行报 R3）[closure-docs 2026-12-06，复审 2026-12-06c T15]；- [ ] **Step 2** 回填；- [ ] **Step 3** 提交 `chore(parity): backfill the ledger for appendix a2 g01 to g12`。
 
 ### Task 42c: 回填 A.2 的 g13 至 g25
 **Files:** `docs/parity/ledger.toml`。覆盖 Claude Code 插件市场、MCP（93 行，P7）、A2A、Agent traces、Workflows、Memory、Decisions、Guardrails（P8）、Policies、Prompts、Tool 管理、SSO 与 SCIM（P6）、Onboarding。其中 MCP 互操作矩阵（5 个协议版本乘 3 种传输）的用例用域选择器时必须带 `reviewer`。- [ ] Step 1 至 3 同上，提交 `chore(parity): backfill the ledger for appendix a2 g13 to g25`。
@@ -869,10 +888,24 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 **Files:** `docs/parity/ledger.toml`。覆盖 Cache 管理至 Health（g38 至 g49，P2、P3、P8、P9、P10）。`/health/*` 行按 P1 D24 的分配：P1 验收 6 行，其余分属 P3、P6、P8、P10。- [ ] Step 1 至 3 同上，提交 `chore(parity): backfill the ledger for appendix a2 g38 to g49`。
 
 ### Task 42e: 回填 A.3 与 §11 场景表
-**Files:** `docs/parity/ledger.toml`。A.3 各清单的状态已在设计的表里（Task 2a），这里只绑定 evidence。§11 场景表每行绑定：本地用例、live 用例或 `drill` 产物，P12 自己的演练行绑定 Task 31 至 35 的用例。A.3.3.1 的 D-* 行按 P3 验收后的状态。- [ ] Step 1 写 `parity::every_s11_row_has_an_evidence_entry_or_is_reported_open`；- [ ] Step 2 回填；- [ ] Step 3 提交 `chore(parity): backfill the ledger for appendix a3 and the section 11 matrix`。
+**Files:** `docs/parity/ledger.toml`。A.3 各清单的状态已在设计的表里（Task 2a），这里只绑定 evidence。§11 场景表每行绑定：本地用例、live 用例或 `drill` 产物，P12 自己的演练行绑定 Task 31 至 35 的用例。A.3.3.1 的 D-* 行按 P3 验收后的状态。- [x] Step 1 写 `parity::gate_rules::every_s11_row_has_an_evidence_entry_or_is_reported_open`（2026-12-06，lane parity-s11：真实设计与真实台账，`rc`、无运行、产物一律无效；有 evidence 的 §11 行不在 open 且必有 R3，没有的只报 R2 并列入 open，测试把 open 清单打印到 stderr）；- [ ] Step 2 回填；- [ ] Step 3 提交 `chore(parity): backfill the ledger for appendix a3 and the section 11 matrix`。
 
 ### Task 42f: 回填 A.4 与 A.4.1
 **Files:** `docs/parity/ledger.toml`。依据 P11（CLI、VS Code 扩展、Terraform provider、镜像、Helm、compose、Homebrew）的验收用例。`不适用` 行的理由由设计原文携带，不重复。- [ ] Step 1 至 3 同上，提交 `chore(parity): backfill the ledger for appendix a4`。
+
+### Task 42g: 无路由、无处置的 A.2 与 A.3.12 行（[用户裁定 2026-12-06：ruling 91]）
+
+来源：审计 2026-12-06 D3。
+
+**Files:**
+- Modify: `crates/api-http/src/{inference,capability_switch,request_log_mw,data_plane_openapi,resources}.rs`、`crates/protocol/src/vector_stores.rs`、`crates/ports/src/provider.rs`、`crates/infra-providers-openai/src/vector_stores.rs`、`crates/app/src/resources/{vector_stores,vector_store_api}.rs`
+- Modify: `docs/parity/ledger.toml`、`tests/test_suite/fixtures/admin/parity/{g26-keys,g28-models}.toml`、设计附录 A.2 g04、g07、g26、g28 与 A.3.12 的行
+- Test: `tests/test_suite/suite/api_http/{gemini_routes,capability_switch,resources_routes}.rs`、`tests/test_suite/suite/app/resources/vector_stores.rs`、`tests/test_suite/suite/infra_providers/{openai_resources,ragflow_vector_stores}.rs`
+
+- [x] **Step 1: 无前缀 Gemini**：`POST /models/{*spec}` 挂同一个 `gemini` 处理函数与策略（`generateContent`、`streamGenerateContent`、`countTokens`），能力开关与请求日志归 Gemini 族，数据面表登记；原"已验收"的无前缀 `generateContent` 行此前并未挂载，改绑真正请求它的用例。
+- [x] **Step 2: vector store files 更新与内容**：`POST .../files/{file_id}`（只收 `attributes`）经 `ManagedResourceService::update`（可见范围 SSOT），`GET .../files/{file_id}/content` 改写 provider id 并带下载头；端口默认发送前拒绝，`OpenAiFamilies` 按参考实现；不计费（第 68 条）。
+- [x] **Step 3: 不适用**：旧 `/vector_store/{new,info,list,update,delete}`、`/key/health`、`/credentials/{name}/jwks`、A.3.12"enterprise routes"与"UI CRUD"，状态格括号内写理由并带裁定标记，不需要 waiver；g26、g28 parity fixture 同步。
+- [x] **Step 4: 提交**（三个提交，见 progress.md 的 route-dispositions 节）。
 
 ### Task 43: 阶段收尾、回写与全量验证
 
@@ -908,13 +941,17 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 | §11 对等矩阵门禁 | 每个"已验收"有 test id | 1 至 6 |
 | §11 Provider 与发布门禁 | release 与 record 缺依赖失败，分层 72 小时与 7 天，报告字段 | 7、8、9、3（`fresh`）、5（R6）、D12 |
 | §11 协议一致性 | MCP 矩阵、Playwright、VS Code 与 Terraform、SDK 契约 | 42c、42f（evidence `kind = "sdk"` 与 `local`） |
-| §11 集成与故障注入表 | 每行必须进发布矩阵 | 2（`S11:` 行抽取）、42e |
+| §11 集成与故障注入表 | 每行必须进发布矩阵 | 2（`S11:` 行抽取）、5（`FromEvidence`：无 evidence 为 open，有 evidence 按已验收走 R3、R6、R10，2026-12-06 回写）、6（R8 对 §11 evidence）、42e |
 | §11 压力验收 | k6 开环加 Rust TTFB 探针，span 采样，检查未决 operation | 16、18、19、21 |
 | §11 P2 回写（故障注入本地方式） | 只终止本用例后端与 CLIENT KILL | 30（目标策略沿用同一原则） |
 | §13 门禁 1 | 附录 A 100%，带审阅理由的不适用 | 5（R2、R4）、6、D4 |
 | §13 门禁 1（[用户裁定 2026-12-05：ruling 57]） | `approvers.toml` 只列用户一人；单人名单下一人可兼任提议、批准、引入提交、录制与审阅，两人以上恢复两两不同（adr_050 决定 7） | 3（`Approvers::holds_every_role`、`parse_waivers`）、5（R4）、6（作者校验）、26（`RecorderIsReviewer`、`WaiverApproverIsProposer`） |
 | §13 门禁 2 | 零 Python | 8、39 |
 | §13 门禁 3 | 严格发布模式全部通过，含压测、SDK 契约与故障注入 | 8、21、23、24、31 至 36、40b |
+| §11 Provider 与发布门禁（live-debt-gate 回写 2026-12-06） | skip 行 id 等于 libtest id（`test_id!()` 派生）；live skip 无欠账行或 id 不在测试清单即阻断（rc 与 cutover） | 8、40b（`live_skip_findings`，`live_debts.toml` 215 条（208 条加 2026-12-06 与并行 lane 对账的 +8、-1；`suite/xtask/release.rs` 断言 215）） |
+| §13 门禁 3（live-debt-gate 回写 2026-12-06） | 基准裁决须恰含 G1–G9 全部门槛（g6a、g6b、g6c 与 g6 聚合），缺少、重复或未知即不通过 | 8、21（`Verdict::gate_set_problems`、`bench_verdicts_stage`） |
+| §13 清理（[用户裁定 2026-12-06：ruling 90]） | 清理核验移出切换门禁，T-0 之后由 `post-cutover-check` 校验并阻断上线收尾 | 39（`Cutover` 九项）、41（`post_cutover_check`） |
+| §13 上线（[用户裁定 2026-12-06：ruling 90]） | 1.0.0 版本号在冻结发布候选 tip 之前提交，记录在该 tip 上产生且保持有效 | 39b、40b |
 | §13 门禁 4 | 离线回放加有状态族预发演练 | 25 至 29 |
 | §13 门禁 5 | 全部组织、模型、凭证、授权文件就绪，内部灰度 | 39（runbook 与清单）、5（`rc` 档） |
 | §13 对等基线冻结 | 基线 `a713ed6bab`，冻结日 | 1（基线提交核对）、29（排期）、OD-7 |
@@ -1125,3 +1162,262 @@ Part A（Task 0 至 11）内部串行：2a 先于 2，5 依赖 1 至 4，6 依�
 - [不匹配] §2.4 零 Python 范围与许可证约束 ↔ 无 `§2.4` 引用：路线图把切换门禁中的零 Python 核对列给 P12。处理：语义上由 Task 8（release-gate 编排 §11 零 Python 门禁）承担，本表该行已记为计划内并注明来源；不需要新增任务。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表（ruling 91、92 增补，2026-12-06，route-dispositions lane）
+
+上文主表与逐节表不变。下表只列本次用户裁定改动的设计条目；§8.13 与 §8.18 在逐节表中记"不在计划内"，就裁定 91、92 改动的部分而言改由本计划 Task 37b、42g 交付，其余部分归属不变。
+
+| 设计条目 | 要求 | 任务 |
+|---|---|---|
+| §8.13 回写：PG 连接池的 RDS IAM 令牌认证与 DB 健康看门狗（[用户裁定 2026-12-06：ruling 92]） | `[postgres.rds_iam]` 显式配置、AWS 身份取现有凭证链、到期前刷新且已打开连接保留、签发失败拒绝新连接不退回密码、URL 无密码且要求 TLS；`[postgres.watchdog]` 探测、重建、运维告警 | 37b |
+| §8.18.3 C 表回写：vector store files 的更新与内容（[用户裁定 2026-12-06：ruling 91]） | 只收 `attributes`、可见范围 SSOT、provider id 改写、下载头、只 OpenAI 线格式实现、不计费 | 42g |
+| 附录 A.2 g04 无前缀 `/models/{m}:countTokens`、`:streamGenerateContent`、`:generateContent`（ruling 91） | 与 `/v1beta/models/{*spec}` 同一处理函数与策略，路由经数据面表登记，拒绝用例，行带用例 id | 42g |
+| 附录 A.2 g07 `POST`/`GET .../files/{file_id}[/content]`（ruling 91） | 同 §8.18.3 C 表回写行，行带用例 id | 42g |
+| 附录 A.2 g07 旧 `/vector_store/{new,info,list,update,delete}`（ruling 91） | 不适用：由 `/admin/v1/vector-stores` 取代，括号内写理由并带裁定标记 | 42g |
+| 附录 A.2 g26 `/key/health`（ruling 91） | 不适用：由 §8.26 健康检查覆盖；fixture `g26-keys.toml` 同步 | 42g |
+| 附录 A.2 g28 `/credentials/{name}/jwks`（ruling 91） | 不适用：由 P6 身份 JWKS 覆盖；fixture `g28-models.toml` 同步 | 42g |
+| 附录 A.3.12"enterprise routes"与"UI CRUD"（ruling 91） | 不适用：没有可对等的具体路由 | 42g |
+| 附录 A.3.10"DB 健康看门狗、Prisma IAM token 刷新循环"（ruling 92） | 行改为已验收并带用例 id，真实 RDS 记 live 欠账 | 37b |
+
+反向（任务 -> 设计条目）。
+
+| 任务 | 来源 |
+|---|---|
+| 37b | §8.13 回写（ruling 92）、附录 A.3.10"DB 健康看门狗、Prisma IAM token 刷新循环" |
+| 42g | §8.18.3 C 表回写（ruling 91）、附录 A.2 g04、g07、g26、g28 与 A.3.12 的上述行 |
+
+### 双向审查结论（ruling 91、92）
+
+**核对范围**：审计 2026-12-06 的 D3、D4 两项与其证据行；用户裁定 91、92 的每一条要求；设计 §8.13、§8.18.3 C 表、附录 A.2 g04、g07、g26、g28、A.3.10、A.3.12 的对应行；本计划 Task 37b、42g。
+
+**正向（设计 → 计划）**：裁定 91 的构建项（无前缀 Gemini 两条加此前未挂载的 `generateContent`，vector store file 更新与内容）与五类不适用行都落在 Task 42g；裁定 92 的配置、令牌刷新、失败关闭、看门狗与 live 欠账都落在 Task 37b。无遗漏。
+
+**反向（计划 → 设计）**：Task 37b、42g 的每个步骤都能追溯到上表的设计条目，无超范围项。
+
+**不匹配清单与处理**：
+- [不匹配] 附录 A.2 g04 无前缀 `generateContent` 行原为"已验收" ↔ 代码无此路由（原用例只请求 `/v1beta` 形式）：处理：Task 42g Step 1 挂载 `/models/{*spec}`，行与 ledger 改绑真正请求无前缀路径的用例。
+- [不匹配] 裁定 91 要求的标记 `[用户裁定 2026-12-06：ruling 91]` ↔ parity 门禁只把 `[设计方决定` 与 `[用户决定` 识别为免 waiver 的标记（`xtask/src/parity/rows.rs` 的 `build_row`）：处理：状态格同时带两者（`[用户裁定 2026-12-06：ruling 91][用户决定]`，与裁定 45 的写法一致），不改门禁代码。
+
+结论：双向无未处理项。
+
+## 设计 ↔ 计划对照表（复审 2026-12-06b N14、N19 增补，startup-env-hygiene lane）
+
+上文各表不变。下表只列本次复审改动的设计条目。
+
+| 设计条目 | 要求 | 任务 |
+|---|---|---|
+| §8.13 回写 URL 规则（ruling 92）：`postgres_rds_iam_invalid` 的启动步骤 | RDS IAM 的 URL、AWS 身份与签发器拒绝都记在 `step = postgres`，不记在 `secrets_kek`；用例 `server::p3_wiring::rds_iam_and_watchdog_rules_exit_2_and_iam_without_tls_refuses_to_start` 断言 `step` | 37b |
+| §8.13 `secret://env/` secret 后端、附录 A.3.5 local 行（N19） | `infra-secrets/src/backends/env.rs` 的环境读取是 secret 后端，不是配置来源；登记 `CRATE_ENV_READS`（1 行） | 7 |
+| §8.13 宿主身份规则、附录 A.3.5 Azure AD 行（N19） | `infra-cloud-auth/src/azure.rs` 的 `default_chain` 读环境服务主体与 workload identity 文件，只服务平台全局凭证；登记（1 行） | 7 |
+| §8.14 与云 SDK 的边界：GCP ADC 只取环境变量指向的文件与元数据服务器（N19） | `infra-cloud-auth/src/gcp.rs` 的 `application_default_provider`；登记（1 行） | 7 |
+| §8.27.1 CLI 存储、P11 计划 S2 与 Task 14（N19） | `cli/src/store/mod.rs` 的 `ProcessEnv` 是 CLI 唯一的 `EnvSource`；登记（1 行） | 7 |
+| §8.19.7 旧 `OTEL_*` 变量（N19，实现期回写；[协调方按推荐裁定 2026-12-06：ruling 115]） | `server/src/startup.rs` 的 `report_legacy_otel_variables` 只读变量名、不读值；设计补记；登记（1 行）；用例 `infra_telemetry::platform_otel::legacy_otel_variables_are_reported_by_name_and_never_by_value`、`xtask::strict_scan::crates_are_scanned_only_for_star_projections_env_reads_and_refusal_reasons` | 7 |
+| §11 测试策略的 strict scan 的 DirectEnvRead 规则扩到 `crates/`（N19） | needle 加 `env::vars(`、`env::vars_os(`；`crates/` 按 `CRATE_ENV_READS`（路径、行数、理由）放行，同一文件多出一行即全部报出；`infra-postgres/build.rs` 的 cargo 变量（2 行）；`tests/test_suite/bin/stdio_mcp_fixture.rs` 加入 `ENV_ALLOWLIST` | 7 |
+
+## 设计 ↔ 计划对照表（parity-ledger lane 增补，2026-12-06）
+
+来源：复审 2026-12-06b（`reaudit-2026-12-06b-p7-p12.md`）的 N11、N12 与"附录状态格陈旧"待办。上文各表不变；下表只列本 lane 改动状态格或台账的设计条目。回填规则同 Part F：只为状态格为"已验收"的行写 evidence，每个用例先核对存在并核对其请求本行路由（或格内写明的新路径）或断言本行行为；live 欠账行与"覆盖部分行为"行不改。
+
+| 设计条目 | 要求 | 任务 |
+|---|---|---|
+| 附录 A.2 g02、g06、g07、g08、g11、g14、g21、g31、g37、g41、g43、g46 中已是"已验收"而台账无 evidence 的 37 行（N11） | 按格内用例绑定 evidence，`[ENT]` 行带 `license_gate = true` | 42b、42c、42d1、42d2 |
+| 附录 A.3.11"健康历史、最新健康状态、部署告警"，A.3.13.5 `include_guardrail_response`、`prompt_id…`，A.3.13.8 `x-litellm-disable-callbacks`（N11） | 按格内用例绑定 evidence | 42e |
+| 附录 A.2 g24 `/login`、`/v2/login`、`/v3/login`、`/scim/v2/placeholders`、`.../merge`、`/sso/debug/login`，g25 `/onboarding/get_token`，g49 `/health/license`（R10） | 核心保留的企业行：授权、community、过期三种条件下同答的用例，`license_gate = true` | 42c、42d2 |
+| 附录 A.1 bigmodel、sambanova、snowflake、wandb 与 A.2 g42 `/get/latest_release_info` 的台账用例名（N12） | 改指重命名后的用例，核对覆盖同一行为 | 42a、42d2 |
+| 附录 A.2 g11 裁定 45 的 8 个云 passthrough 行 | 状态格改"已验收"并绑定 evidence | 42b |
+| 附录 A.2 g14 中"已验收待 Task 41 与 live 证据"且用例在树的 37 行 | Task 41 已合入；状态格改"已验收"并绑定 evidence；无用例的 `/v1/mcp/access_groups`、`POST .../oauth-user-credential` 不改 | 42c |
+| 附录 A.2 g04 `POST /interactions`，g21 policy all-versions 删除与 validate，g39 external-logs，g42 latest-release，g46 `/plugin-proxy/*` | 状态格改"已验收"并绑定 evidence；g04 读取、删除、取消三行与 g25 `/invitation/new` 保持"实现中"，改正陈旧理由 | 42b、42c、42d2 |
+| 附录 A.2 g33 裁定 67 的 25 个 analytics 行 | 状态格改"已验收"并绑定 evidence | 42d1 |
+| 附录 A.3.1 `vector_store_pre_call_hook`、A.3.3 `autorouter_baseline_cache`、A.3.4 redis batch、A.3.5 file、A.3.6 `responses_api_deployment` 与 P9 的 6 个智能路由行、A.3.9 compliance 与 onboarding | 状态格改"已验收"并绑定 evidence | 42e |
+| 附录 A.4.1"版本更新检查、博客 feed" | 状态格改"已验收"并绑定 evidence；其余 A.4、A.4.1 行记 live 欠账，不改 | 42f |
+
+反向（任务 -> 设计条目）。
+
+| 任务 | 来源 |
+|---|---|
+| 37b | §8.13 回写 URL 规则（N14 步骤字段） |
+| 7 | §8.13、§8.14、§8.19.7、§8.27.1、附录 A.3.5 的环境读取放行行与 §11 测试策略的 strict scan（N19） |
+
+### 双向审查结论（复审 2026-12-06b N14、N19）
+
+**核对范围**：复审 2026-12-06b-p7-p12 的 N14 与"Checked and clean"中的 `std::env` 读取清单；设计 §8.13 URL 规则、§8.13 secret 后端与宿主身份、§8.14 云 SDK 边界、§8.19.7、§8.27.1、附录 A.3.5 的 local 与 Azure AD 行；P11 计划 S2 与 Task 14；用户裁定 1-112 中涉及环境变量的条目（40、54、98，均不放行也不禁止这五处）；本计划 Task 7、Task 37b Step 4。
+
+**正向（设计 → 计划）**：N14 的步骤字段要求落在 Task 37b Step 4，用例断言 `step`。N19 的五处环境读取逐一对到设计条目（上表），全部放行登记，没有需要改为配置输入的；strict scan 规则扩到 `crates/` 落在 Task 7（strict scan）。无遗漏。
+
+**反向（计划 → 设计）**：本节改动的每一步都能追溯到上表条目，无超范围项。
+
+**不匹配清单与处理**：
+- [不匹配] §8.13 URL 规则只写 `error_kind` ↔ 代码把拒绝记在 `secrets_kek` 步骤：处理：设计补写 `step = postgres`，代码改为 `POSTGRES`，用例加断言。
+- [不匹配] §8.19.7 只写旧 `OTEL_*` 与配置键一一对应 ↔ 代码在启动时列举环境变量名并打 WARN：处理：设计补记已交付行为（P8 Task 36），代码不变；是否保留该提示请协调方确认（见 lane 报告）。
+- [不匹配] strict scan 的 DirectEnvRead 只扫 `tests/test_suite` 与 `xtask` ↔ 常设规则"配置不走环境变量"覆盖生产代码：处理：规则扩到 `crates/`，按行数放行。
+
+结论：双向无未处理项。
+
+| 42a | 附录 A.1 bigmodel、sambanova、snowflake、wandb 的台账用例名（N12） |
+| 42b | 附录 A.2 g02、g04、g06、g07、g08、g11 的上述行 |
+| 42c | 附录 A.2 g14、g21、g24、g25 的上述行 |
+| 42d1 | 附录 A.2 g31、g33、g37 的上述行 |
+| 42d2 | 附录 A.2 g39、g41、g42、g43、g46、g49 的上述行 |
+| 42e | 附录 A.3.1、A.3.3、A.3.4、A.3.5、A.3.6、A.3.9、A.3.11、A.3.13.5、A.3.13.8 的上述行 |
+| 42f | 附录 A.4.1"版本更新检查、博客 feed" |
+
+### 双向审查结论（parity-ledger lane）
+
+**核对范围**：复审 N11 的 43 个 R3 行与 14 个 R10 行，N12 的 5 个用例名，附录中仍为"实现中"或"未开始"的非 A.1、非 §11 行（239 行）逐行核对；`xtask/src/parity/{gate,ledger,rows,ratchet}.rs` 的 R2 至 R11 判据。
+
+**正向（设计 → 计划）**：上表每个设计条目都落在 Part F 的回填任务上，无遗漏。
+
+**反向（计划 → 设计）**：本 lane 只改状态格与 `docs/parity/ledger.toml`，每个 evidence 块都能追溯到上表的一行，无超范围项。
+
+**不匹配清单与处理**：
+- [不匹配] A.2 g14 `/mcp-rest/test/tools/list` 格内用例 ↔ 该用例只请求 `/mcp-rest/test/connection`：处理：格与 evidence 改指 `http_mcp::admin_servers::test_connection_goes_through_url_policy_and_returns_only_sanitized_class`。
+- [不匹配] A.2 g25 `/invitation/new` 格写"生产装配不暴露" ↔ 代码已挂载（`server::p8_wiring::invitation_route_is_exposed_only_with_a_delivery_implementation`）：处理：改正理由，状态保持"实现中"，因格内要求的创建每 actor 限流没有专用用例。
+- [不匹配] A.2 g04 interactions 格写"`InteractionsProvider` 尚无实现者" ↔ `infra-providers-google` 已实现：处理：创建行改"已验收"，读取、删除、取消三行改正理由并保持"实现中"（没有网关级用例）。
+
+结论：双向无未处理项；状态仍为"实现中"的行见 progress.md 本 lane 一节。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 125 与 reaudit 2026-12-06c 机械检查，lane caps-refuse）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记 Task 7 `strict_scan` 的四条新规则（来源 reaudit-2026-12-06c 附录 A 的 `ClampedClientValue` 提议、模式 4 的 actor 助手禁令、模式 6 的 `_actor` 与矩阵覆盖检查）。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.21.14 上限拒绝不截断：`ClampedClientValue` | `crates/` 中写有客户端上限字样的行调用 `.min(`/`.clamp(` 即违规，`CLAMP_ALLOWLIST`（文件、行内文本、理由）放行附录 A 的 OK 行；`session/realtime.rs` 一行标"fixed by lane realtime-frames"，合并后由协调方删除 | Task 7 补丁：`xtask/src/strict_scan.rs`；用例 `xtask::strict_scan::a_clamp_of_a_client_limit_in_crates_outside_the_allowlist_is_rejected` |
+| §8.21.14 handler 不做授权判断：`UnusedActorInFlows` | `impl ... *Flows for ...`（含 `flows!` 形式）中的 `_actor` 参数即违规；`admin/system.rs` 的 `egress_ips` 标"fixed by lane visible-scope-sweep (I76)" | Task 7 补丁；用例 `xtask::strict_scan::an_unused_actor_in_an_admin_flows_impl_is_rejected_and_elsewhere_is_not` |
+| §8.21.14 可见范围 SSOT：`ActorScopeHelperCopy` | `fn actor_orgs`/`fn actor_teams` 只能定义在 `ACTOR_SCOPE_HELPER_ALLOWLIST` 的五个文件；`platform/mod.rs` 为常设，其余四个标"fixed by lane visible-scope-sweep" | Task 7 补丁；用例 `xtask::strict_scan::a_new_copy_of_the_actor_scope_helpers_is_rejected_outside_the_allowlist` |
+| §8.21.14 矩阵覆盖：`AdminResourceWithoutMatrixRow` | `AdminResource` 每个变体在 `authz_matrix.toml` 至少一行；当前 42 个变体无行，逐个列入 `MATRIX_ROW_PENDING`（`McpToolPrices`、`System` 标"fixed by lane visible-scope-sweep"） | Task 7 补丁；用例 `xtask::strict_scan::an_admin_resource_without_a_matrix_row_is_rejected_unless_it_is_pending`、`xtask::strict_scan::every_pending_matrix_resource_is_a_variant_of_admin_resource` |
+| §8.21.14 清单理由 | 新清单每项在 `crates/` 下且写明理由；真实仓库零违规 | 用例 `xtask::strict_scan::every_new_allowlist_entry_is_under_crates_and_names_a_reason`、`xtask::strict_scan::the_real_repository_has_zero_violations`；`crates_are_scanned_only_for_star_projections_env_reads_and_refusal_reasons` 改名 `crates_are_not_scanned_for_the_test_only_rules` |
+
+**双向审查结论**：核对范围为设计 §8.21.14 骨架约定段的两处回写（ruling 125 机械检查、模式 4/6 机械检查）与提交 `feat(xtask): strict scan refuses ...`。正向，四条规则与清单理由各有一行；反向，该提交只改 `xtask/src/strict_scan.rs` 与其 suite 文件，全部追溯到上表。不匹配项：审计称"只有 `McpToolPrices` 无矩阵行"，实际 42 个变体无行，处理为逐个列入 `MATRIX_ROW_PENDING`（新变体不得无行），补写矩阵行不在本 lane 范围。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 134，lane authz-matrix-rows）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。ruling 134：`AdminResource` 每个变体在 `tests/test_suite/fixtures/admin/authz_matrix.toml` 有行。本 lane 为 `MATRIX_ROW_PENDING` 中除 `McpToolPrices`、`System`（lane visible-scope-sweep）外的 40 个变体补行，行描述 `domain::authz::authorize` 现行规则，不改授权行为。矩阵用例新增 8 个关系（`own_org_provider`、`other_org_provider`、`platform_provider`、`own_org_owner_org_only`、`own_org_owner_other_orgs_too`、`own_org_owner_platform`、`own_org_provider_owner_org_only`、`own_org_provider_owner_other_orgs_too`），使身份资源与 owner 上限资源也有 allow 行。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §6.2 RBAC：每个资源有对应权限 | 40 个变体的矩阵行；用例 `domain::authz_matrix::every_role_scope_resource_action_cell_matches_the_table` | Task 7 补丁（矩阵覆盖规则的数据侧） |
+| §8.11.2 users、memberships、tags、end-users、access-groups、grants、tenant-defaults | `Users`、`Memberships`、`Tags`、`EndUsers`、`AccessGroups`、`Grants`、`TenantDefaults` 行（P；O；memberships 另有 T 与 viewer 读） | 同上 |
+| §8.11.1 invitations、oauth-clients | `Invitations`（P；O；T）、`OauthClients`（现行规则仅 P，见 progress 发现 F2） | 同上 |
+| §8.11.4 model-groups、deployments | `ModelGroups`、`Deployments` 行（P 全局，O 组织私有） | 同上 |
+| §6.2 插件权限 | `Plugins` 行 | 同上 |
+| §8.11.8 audit-logs | `AuditLogs` 行（P；O 读） | 同上 |
+| §8.21.12 RBAC 补充 | `IdentityProviders`、`RoleMappings`、`ScimTokens`、`ScimGuard`、`EmailDomains`、`JwtKeyMappings`、`UserIdentities`、`AuthSettings`、`AuthPolicy`、`Sessions` 行；新用例 `app::identity::scim::scim_guard_state_and_reset_are_refused_outside_the_providers_owner` | 同上 |
+| §8.17.15 授权管理 API | `License`、`DeploymentIdentity`、`GatedConfigs` 行 | 同上 |
+| §8.10.7、§8.10.23 MCP 授权 | `McpOpenapiSpecs`、`McpStdioSpecs`、`McpToolsets`、`McpGrants`、`McpSubmissions`、`McpSessions`、`McpUserCredentials`、`McpPermissions`、`McpSettings`、`McpCatalog` 行 | 同上 |
+| §8.11.5 tools | `Tools` 行（平台 Target；O 经 `McpServers` 到达本组织 server 的工具） | 同上 |
+| §8.11 平台级资源 | `ProviderSpecs`、`Cache`、`JobRuns` 行 | 同上 |
+
+**双向审查结论**：核对范围为 ruling 134、`feature/caps-refuse` 的 `MATRIX_ROW_PENDING`（42 项）、`crates/domain/src/authz.rs` 的 `role_allows`、`org_manages`、`within_owner_ceiling`、`org_admin_provider_allows`、`self_service_allows`，以及各用例构造 Target 的位置。正向：40 个变体各有行，`McpToolPrices`、`System` 不在本 lane。反向：两个提交只改矩阵 toml、矩阵用例与 scim 用例，全部追溯到上表。不匹配项（规则窄于设计，未改行为，见 progress 本 lane 发现）：§8.10.23 `mcp-settings` 组织覆盖与 `mcp-catalog` 的 org_admin 读、§8.11.5 `tools` 的 O、T 作用域、§8.11.1 `oauth-clients` 的 M 作用域与路由缺失；`McpSubmissions` 变体无用例使用。结论：本 lane 范围内双向无未处理项，上述发现交协调方裁定。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 137，lane authz-design-alignment）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。ruling 137 对 lane authz-matrix-rows 的发现 F1 至 F5 裁定：规则按设计边界放宽或删除，每个放宽的 allow 格旁边加 deny 格，每条边界一个拒绝用例。设计回写见 §8.10.23 表后、§8.11.1 表后（`oauth-clients` 接口契约）、§8.11.5 表后。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.10.23 `mcp-server-submissions` RBAC（`mcp_server:submit` / `mcp_submission:review`） | F1：删除无用例检查的 `AdminResource::McpSubmissions`、权限名 `mcp_submissions:*`、矩阵行与 `domain::authz_identity` 中的引用；提交与审批继续用 `Action::McpSubmit`、`McpReviewSubmission` | Task 7 补丁（ruling 137 F1） |
+| §8.10.23 `mcp-settings`（`org_admin` 组织覆盖） | F3：`McpSettings` 进入 `org_manages`；`app::mcp::settings` 的组织覆盖读写以该组织为 Target，平台文档保持平台 Target；矩阵行 own_org allow、other_org 与 platform deny；用例 `app::mcp::settings::an_org_admin_reads_and_narrows_its_own_organizations_override`、`app::mcp::settings::an_org_admin_is_refused_the_platform_document_and_another_organizations_override`、`http_mcp::admin_me::settings_org_admin_writes_its_own_override_and_is_refused_the_platform_and_other_orgs`、`domain::authz_identity::mcp_settings_override_is_read_and_written_by_its_own_org_admin_only` | Task 7 补丁（ruling 137 F3） |
+| §8.10.23 `mcp-catalog/*`（`platform_viewer`/`org_admin` 及以上） | F4：`org_admin_allows` 读 `McpCatalog`；`app::mcp::embedded_catalog` 以 `visible_scope` 判定读者；矩阵行 own_org read allow、write deny、other_org deny、project_admin deny；用例 `http_mcp::admin_me::catalogs_are_read_by_platform_viewers_and_org_admins_and_refused_to_team_roles`、`domain::authz_identity::mcp_catalog_is_read_by_an_org_admin_in_its_own_organization_only` | Task 7 补丁（ruling 137 F4） |
+| §8.11.5 `tools`（P；O；T 本团队覆盖） | F5：`Tools` 进入 `org_manages`，`team_admin_allows` 读写 `Tools`；`app::mcp::tool_registry` 的列表、详情与覆盖写以 `tools` 的 `visible_scope` 加团队所属组织判定，覆盖写改用 `tools:write`；矩阵行 O、T 的 allow 与相邻 deny；用例 `http_mcp::admin_catalog::team_admin_reads_its_organizations_tools_with_only_its_own_team_overrides`、`domain::authz_identity::tools_are_written_by_the_owning_org_admin_and_by_a_team_admin_at_its_own_team_only` | Task 7 补丁（ruling 137 F5；含 cherry-pick 的 visible-scope-sweep `7e017ff8b21`） |
+| §8.11.1 `oauth-clients`（`oauth_clients:read/write`，P；M） | F2：契约写回设计；`self_service_allows` 让调用方读写自己的授权；`app::oauth::grants::OAuthClientAdmin`、端口 `GrantAdminRepo::revoke_audited`、`PgGrants` 实现（审计与吊销同一事务）；路由 `GET /admin/v1/oauth-clients`、`DELETE /admin/v1/oauth-clients/{grant_id}`（`TABLE_ROUTES`）；矩阵行；用例 `app::oauth::refresh::oauth_grants_are_listed_and_revoked_by_their_user_and_a_platform_admin_only`、`domain::authz_identity::every_user_lists_and_revokes_its_own_oauth_grants_and_only_a_platform_admin_anothers`；`http_identity::admin_me` 无角色用户的权限名清单增加 `oauth_clients:read/write` | Task 7 补丁（ruling 137 F2） |
+
+**双向审查结论**：核对范围为 ruling 137 的 F1 至 F5、设计 §8.10.23、§8.11.1、§8.11.5 的 RBAC 与作用域列、`crates/domain/src/authz.rs` 的 `org_manages`、`org_admin_allows`、`team_admin_allows`、`self_service_allows`，以及 `app::mcp::{settings, embedded_catalog, tool_registry}`、`app::oauth::grants` 构造 Target 的位置。正向：五项各有任务与拒绝用例。反向：本 lane 的提交只改上表列出的规则、用例、路由、端口与测试，外加设计回写与本节，全部追溯到上表。不匹配项：无。偏差记录：F5 的覆盖写入者从 `keys:write` 改为 `tools:write`，`project_admin` 与 key 持有者不再能写工具覆盖（设计无 M、project 作用域，按边界收窄）；F4 中 `platform_viewer` 原本已可读，未改。结论：双向无未处理项。
+
+## 设计 ↔ 计划对照表（协调方按推荐裁定 2026-12-06：ruling 130，closure-code-gaps lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §13 第 4 项 离线回放验收：批次 O2 记录缺失、`pending` 或不完整时切换门禁拒绝（adr_010 §6） | `xtask::replay_gate::manifest::Manifest::reconciliation_gap`（唯一判定）、`ReplayRule::BatchUnreconciled`（`manifest_findings`）；测试 `xtask::replay_gate::gate::a_batch_whose_reconciliation_is_missing_or_pending_fails_at_cutover`、`xtask::replay_gate::gate::a_not_reconcilable_batch_passes_only_with_its_reason_and_price_evidence`；`every_recorded_batch_is_reconciled_with_the_providers_own_export` 复用判定并另查 `o2/` | 已实现，待编译验证 |
+
+**双向审查结论**：核对范围为设计 §13 第 4 项的 ruling 130 注与 adr_010 §6 批次判定。正向一行覆盖缺失、pending、不完整三种拒绝；反向改动文件（`xtask/src/replay_gate/{manifest,mod}.rs`、`suite/xtask/replay_gate.rs`）都追溯到本行。不匹配清单：无。
+
+## 设计 ↔ 计划对照表（协调方按推荐裁定 2026-12-06：ruling 138，closure-code-gaps lane 第二轮）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §2（对外契约）`litellm-client` 主版本与 `/admin/v<N>` 绑定：切换门禁 Preconditions 在 llvm-cov 与 rustup 主机检查之前拒绝 `0.y.z` 预发布与主版本不等的客户端 | Task 39b 补丁：`xtask::release::client_follows_admin_api`（复用 `release_check::check_client_major`、`api_path_major`），`preconditions` 在 cutover profile 下先调用；测试 `xtask::release::cutover_precondition_fails_while_the_client_version_is_pre_1_0`、`xtask::release::cutover_precondition_passes_when_client_major_equals_the_admin_api_major` | 已实现，待编译验证 |
+
+**双向审查结论**：核对范围为设计 §2 对外契约段的 ruling 138 注与 P11 OD-12。正向一行覆盖预发布、主版本不等与检查次序；反向改动文件（`xtask/src/release.rs`）追溯到本行。不匹配清单：无。
+
+## 设计 ↔ 计划对照表补行（ruling 105，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M11（T11）：ruling 105 只在 Task 37b 的步骤里出现，没有对照表行。
+
+| 设计条目 | 要求 | 任务 |
+|---|---|---|
+| §8.13 RDS IAM 回写（[协调方按推荐裁定 2026-12-06：ruling 105]）①：不改 parity 门禁，裁定 91 的不适用行保持双标记 | 文档约束，无代码 | 42g |
+| §8.13 ruling 105 ②：测试库保持 `trust`，错误令牌被拒由真实 RDS 的 live 用例覆盖 | live 欠账（route-dispositions lane 登记的 RDS id） | 37b |
+| §8.13 ruling 105 ③：最后一个 `PgPools` 句柄被丢弃时令牌刷新任务停止 | 用例 `infra_postgres::pools::dropping_every_handle_of_a_pool_set_stops_its_token_refresh` | 37b |
+
+反向（任务 -> 设计条目）。
+
+| 任务 | 来源 |
+|---|---|
+| 37b | §8.13 ruling 105 ②③ |
+| 42g | §8.13 ruling 105 ① |
+
+### 双向审查结论（ruling 105 补行）
+
+**核对范围**：设计 §8.13 ruling 105 条的三点；本计划 Task 37b、42g。**正向**：三点各一行。**反向**：两个任务都回指该条。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表（closure-docs lane 增补，2026-12-06）
+
+来源：复审 2026-12-06c（`reaudit-2026-12-06c-closure.md`）T1、T2、T3、T7、T9、T10、T12 与协调方裁定 115-117、127-129。上文各表不变；下表只列本 lane 改动状态格、标记或台账的设计条目。翻转规则：只有用例在仓库记录的最近全量运行（`e4bbc59ed1`，12919 passed）的树中、且读过用例体确认覆盖本行时才改"已验收"并同提交写 evidence（ruling 128）。
+
+| 设计条目 | 要求 | 任务 |
+|---|---|---|
+| §8.2 E-T21-5 ruling 100 标记、B7 字符串数组 prompt 流式合并的 UD-36 标记（T2、T3） | 改为 `[协调方按推荐裁定 …]`（ruling 129） | 42e |
+| 附录 A.3.1 `vector_store_pre_call_hook`、A.3.4 redis batch、A.3.6 `responses_api_deployment`、A.3.3.1 D-T5（T1） | 无记录的运行：状态格回到"实现中"（ruling 128） | 42e |
+| 附录 A.3.3.1 D-T5 状态格（T10） | 改指 `app::inference::pipeline::chat_max_tokens_above_capacity_is_refused_with_the_limit_named` | 42e |
+| 附录 A.1 a2a、soniox（T12） | 改正陈旧文字，状态不变 | 42a |
+| 附录 A.2 g14 `POST /v1/mcp/server/{id}/oauth-user-credential`（T7） | 映射改为 `POST /authorize/connect`，fixture `g14-mcp.toml` 同步，状态不变 | 42c |
+| 附录 A.2 g07、g10、g14、g25 的 4 个陈旧行（T9） | 改"已验收"并绑定 `stale-*` evidence | 42b、42c |
+| 附录 A.3.1、A.3.2、A.3.3、A.3.6、A.3.8、A.3.9、A.3.12、A.3.13.1、A.3.13.3、A.3.13.5、A.3.13.7 的 44 个陈旧行（T9） | 同上 | 42e |
+| 附录 A.4 的 4 个陈旧行（T9） | 同上 | 42f |
+| 附录 A.2 g01、g03、g04 agents、A.3.6 `continuation_prefill`、A.4.1 completion 行（T5，ruling 127） | 状态格写明 lane closure-tests 的 live 欠账 id，状态不变 | 42b、42e、42f |
+| 附录 A.2 g04、g05、g21、g33、g46，A.3.7、A.3.10、A.3.13.1 的 14 个 C-test 行 | 状态格写明 lane closure-tests 的专用用例，无记录的运行，状态不变 | 42b、42c、42d1、42d2、42e |
+
+反向（任务 -> 设计条目）。
+
+| 任务 | 来源 |
+|---|---|
+| 42a | 附录 A.1 a2a、soniox |
+| 42b | 附录 A.2 g01、g03、g04、g05、g07、g10 的上述行 |
+| 42c | 附录 A.2 g14、g21、g25 的上述行 |
+| 42d1 | 附录 A.2 g33 的上述行 |
+| 42d2 | 附录 A.2 g46 的上述行 |
+| 42e | §8.2 与 B7 标记，附录 A.3.x 的上述行 |
+| 42f | 附录 A.4、A.4.1 的上述行 |
+
+### 双向审查结论（closure-docs lane）
+
+**核对范围**：复审 T1、T2、T3、T7、T9（95 个 S 行逐行读用例体）、T10、T12 与 ruling 127 的 T5 行、C-test 行；`xtask/src/parity/{gate,rows,ledger}.rs` 的 R2、R3、R5、R9、R10。
+
+**正向（设计 → 计划）**：上表每个设计条目都落在 Part F 的回填任务上。**反向（计划 → 设计）**：本 lane 只改状态格、标记、fixture `g14-mcp.toml` 与 `docs/parity/ledger.toml`，每个 `stale-*` evidence 块都追溯到上表一行。
+
+**不匹配清单与处理**：
+- [不匹配] 95 个 S 行中 43 行的用例不覆盖本行要求（ENT 行无授权门控用例、只测拒绝不测效果、只有 live 登记无用例 id、用例晚于记录的运行）：处理：保持"实现中"，逐行理由见 progress.md 本 lane 一节，缺的用例列给 lane closure-tests。
+- [不匹配] A.2 g14 `POST .../oauth-user-credential` 映射到只有 DELETE 的管理路由 ↔ 用户 token 由授权流程存入：处理：映射改为 `POST /authorize/connect`；路由级用例缺失，保持"实现中"。
+
+结论：双向无未处理项。
+
+## 设计 ↔ 计划对照表补行（合并分支 merge-1206c 的 strict_scan 清单收尾，2026-12-06）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.21.14 矩阵覆盖：`AdminResourceWithoutMatrixRow` 无例外 | 每个变体都已有矩阵行，删除 `MATRIX_ROW_PENDING` 与其放行判断（含已删除变体 `McpSubmissions`） | `xtask/src/strict_scan.rs::matrix_row_violations`；用例 `xtask::strict_scan::an_admin_resource_without_a_matrix_row_is_rejected` |
+| §8.21.14 `UnusedActorInFlows` 无例外 | `egress_ips` 已做 system 读与 `McpServers` 写判断，删除放行清单 | `xtask/src/strict_scan.rs::unused_actor_violations`；用例 `xtask::strict_scan::an_unused_actor_in_an_admin_flows_impl_is_rejected_and_elsewhere_is_not` |
+| §8.21.14 `ClampedClientValue`、`ActorScopeHelperCopy` 清单 | 删除已合入修复的项：realtime `asked.min(cap)`，以及 `agents/service.rs`、`policy/{admin,preview,templates}.rs` 的 actor 助手 | `CLAMP_ALLOWLIST`、`ACTOR_SCOPE_HELPER_ALLOWLIST`；用例 `xtask::strict_scan::the_real_repository_has_zero_violations` |
+
+**双向审查结论**：核对范围为设计 §8.21.14 骨架约定段的 merge-1206c 回写与本次收尾提交。正向，回写的三项各有一行；反向，提交只改 `xtask/src/strict_scan.rs`、其 suite 文件与上述设计句，全部追溯到上表。不匹配清单：无。

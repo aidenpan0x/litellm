@@ -25,6 +25,17 @@ pub enum DbError {
     Query(#[from] sqlx::Error),
 }
 
+impl DbError {
+    /// Whether a statement gave up waiting for a lock under `lock_timeout` (SQLSTATE 55P03
+    /// `lock_not_available`): the lock holder was busy, the database is not unwell.
+    pub fn is_lock_timeout(&self) -> bool {
+        match self {
+            DbError::Query(sqlx::Error::Database(db)) => db.code().as_deref() == Some("55P03"),
+            _ => false,
+        }
+    }
+}
+
 /// Failure to build the connection pools or to probe durable commits.
 #[derive(Debug, thiserror::Error)]
 pub enum PoolError {
@@ -47,6 +58,11 @@ pub enum PoolError {
     /// A pool did not drain within `close_timeout`; a connection was still checked out.
     #[error("pool `{pool}` did not drain within the close timeout")]
     CloseTimeout { pool: &'static str },
+    /// RDS IAM authentication is configured and no token could be issued for a new connection;
+    /// the connection is refused, never made with a password instead. The reason never carries a
+    /// token.
+    #[error("no RDS IAM token could be issued, the connection is refused: {0}")]
+    IamToken(String),
     /// A query failed.
     #[error("database error: {0}")]
     Db(#[source] sqlx::Error),

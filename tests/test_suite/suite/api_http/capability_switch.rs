@@ -53,6 +53,8 @@ fn every_path_form_of_a_family_maps_to_it_and_other_paths_to_none() {
         ("/.well-known/skills/index.json", Some(Skills)),
         ("/.well-known/agent-skills/index.json", Some(Skills)),
         ("/v1beta/models/gemini:generateContent", Some(Gemini)),
+        ("/models/gemini:countTokens", Some(Gemini)),
+        ("/models/gemini:streamGenerateContent", Some(Gemini)),
         ("/v1beta/interactions/i_1", Some(Gemini)),
         ("/v1beta/agents/agent_1/versions", Some(Gemini)),
         ("/a2a/agent_1/message/send", Some(A2a)),
@@ -72,10 +74,11 @@ fn every_path_form_of_a_family_maps_to_it_and_other_paths_to_none() {
         ("/anthropic/v1/messages", None),
         ("/pt/echo/hello", None),
         ("/v1/models", None),
+        ("/models", None),
         ("/v1/models/gpt", None),
         ("/health/ready", None),
         ("/admin/v1/keys", None),
-        ("/utils/token_counter", None),
+        ("/v1/utils/token_counter", None),
         ("/", None),
         ("", None),
     ];
@@ -239,6 +242,7 @@ const NOT_FAMILIES: &[(&str, &str)] = &[
 const NOT_FAMILY_PATHS: &[&str] = &[
     "/v1/models",
     "/utils/",
+    "/v1/utils/",
     "/api/event_logging/",
     "/harness/v1/models",
     "/rag/",
@@ -354,9 +358,9 @@ async fn switching_skills_off_refuses_the_skill_routes_and_the_well_known_index(
 }
 
 #[tokio::test]
-async fn switching_gemini_native_off_refuses_the_v1beta_routes() {
+async fn switching_gemini_native_off_refuses_the_v1beta_and_unprefixed_model_routes() {
     refuses_exactly(EndpointFamily::Gemini, |path, _| {
-        path.starts_with("/v1beta/")
+        path.starts_with("/v1beta/") || path.starts_with("/models/")
     })
     .await;
 }

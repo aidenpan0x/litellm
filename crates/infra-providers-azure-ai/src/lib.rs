@@ -520,6 +520,20 @@ impl Provider for AzureAiAdapter {
         ProviderId(PROVIDER_ID.to_owned())
     }
 
+    /// The keys of a protocol are the ones the spec that serves it on this deployment takes
+    /// (user ruling 122).
+    fn accepted_extra(
+        &self,
+        protocol: Protocol,
+        d: &DeploymentView<'_>,
+    ) -> std::collections::BTreeSet<String> {
+        if family_of_deployment(d).contains(protocol) {
+            self.services.accepted_extra(protocol, d)
+        } else {
+            self.inner(d).accepted_extra(protocol, d)
+        }
+    }
+
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
         let own = self.inner(d).capabilities(d);
         let own = if is_cohere_embed(&upstream_model_of(d.row, d.captured_model)) {
@@ -717,13 +731,19 @@ impl OcrProvider for AzureAiAdapter {
     }
 }
 
+/// The id of Azure OpenAI, `litellm_infra_providers_openai::AZURE_ID` (that crate is not a
+/// dependency of this one; a test pins the two together).
+const AZURE_OPENAI_ID: &str = "azure";
+
 /// The Azure AD scope of a token minted for a deployment of `provider`: the Agent Service's for
-/// `azure_ai_agents`, the Cognitive Services scope for every other Azure provider.
-pub fn ad_scope(provider: &str) -> &'static str {
-    if provider == agents::PROVIDER_ID {
-        agents::AD_SCOPE
-    } else {
-        COGNITIVE_SERVICES_SCOPE
+/// `azure_ai_agents`, the Cognitive Services scope for Azure OpenAI and Azure AI. Any other
+/// provider is not served an Azure AD token at all (`None`), so a service principal's token is
+/// never minted for a deployment that is not Azure's.
+pub fn ad_scope(provider: &str) -> Option<&'static str> {
+    match provider {
+        agents::PROVIDER_ID => Some(agents::AD_SCOPE),
+        PROVIDER_ID | AZURE_OPENAI_ID => Some(COGNITIVE_SERVICES_SCOPE),
+        _ => None,
     }
 }
 

@@ -17,7 +17,7 @@ use litellm_domain::passthrough::provider::{
     exact_path, headers, methods, route_of, takes_deployment_credential, valid_azure_deployment,
     valid_region,
 };
-use litellm_domain::passthrough::route::{HttpMethod, PassthroughRoute};
+use litellm_domain::passthrough::route::{HttpMethod, PassthroughRoute, suffix_of};
 use litellm_domain::passthrough::usage::{Exchange, Handler, parser};
 use litellm_domain::router::policy::Endpoint;
 use litellm_ports::config::DeploymentRow;
@@ -104,21 +104,10 @@ fn price_required() -> AppError {
     }))
 }
 
-/// What a cloud provider route (user ruling 45 of 2026-12-05) adds to the target, with `req`
-/// rewritten for the deployment: the deployment's upstream model replaces the one the caller
-/// named, and the deployment's own API version and watsonx scope are the ones that go upstream. A
-/// request the gateway cannot meter, or whose upstream model the catalog does not price, is
-/// refused before anything is sent.
-fn cloud_route(
-    snapshot: &Snapshot,
-    handler: Handler,
-    prefix: &str,
-    captured: Option<&str>,
-    deployment: &DeploymentRow,
-    base: &Url,
-    req: &mut PassthroughRequest,
-) -> Result<CloudRoute, AppError> {
-    let model = upstream_model_of(deployment, captured).into_owned();
+/// A non-GET request the handler's parser does not meter is refused before its model is read or
+/// anything is sent (coordinator ruling 114; ruling 118 price presence first): it could only be
+/// settled at 0. A Cursor write is one (ruling 119).
+fn metered_or_refused(handler: Handler, req: &PassthroughRequest) -> Result<(), AppError> {
     let metered = parser(handler).applies(&Exchange {
         method: req.method,
         path: &req.path,
@@ -135,6 +124,20 @@ fn cloud_route(
         );
         return Err(price_required());
     }
+    Ok(())
+}
+
+/// The upstream model of `deployment` that a built-in provider route is priced under (user ruling
+/// 45 of 2026-12-05 for the cloud routes, coordinator ruling 114 for every built-in route): a deployment whose
+/// upstream model the catalog does not price is refused before anything is sent, so it is never
+/// settled at 0.
+fn priced_model(
+    snapshot: &Snapshot,
+    handler: Handler,
+    captured: Option<&str>,
+    deployment: &DeploymentRow,
+) -> Result<String, AppError> {
+    let model = upstream_model_of(deployment, captured).into_owned();
     if snapshot
         .entry_for(None, handler.catalog_provider(), &model, None)
         .is_none()
@@ -146,18 +149,32 @@ fn cloud_route(
         );
         return Err(price_required());
     }
+    Ok(model)
+}
+
+/// What a cloud provider route (user ruling 45 of 2026-12-05) adds to the target, with `req`
+/// rewritten for the deployment: the deployment's upstream `model` (from [`priced_model`])
+/// replaces the one the caller named, and the deployment's own API version and watsonx scope are
+/// the ones that go upstream.
+fn cloud_route(
+    handler: Handler,
+    prefix: &str,
+    model: &str,
+    deployment: &DeploymentRow,
+    base: &Url,
+    req: &mut PassthroughRequest,
+) -> Result<CloudRoute, AppError> {
     let region = match handler {
-        Handler::Bedrock => Some(bedrock_region(deployment, base, &model).ok_or(
+        Handler::Bedrock => Some(bedrock_region(deployment, base, model).ok_or(
             AppError::ModelUnavailable {
                 group: deployment.model_group_id,
             },
         )?),
         _ => None,
     };
-    rewrite(handler, prefix, deployment, &model, req)?;
+    rewrite(handler, prefix, deployment, model, req)?;
     Ok(CloudRoute {
         deployment: deployment.clone(),
-        model,
         region,
     })
 }
@@ -379,6 +396,17 @@ impl PassthroughService {
         prefix: &str,
         req: &mut PassthroughRequest,
     ) -> Result<PassthroughTarget, AppError> {
+        // A path that leaves the provider prefix is not a route at all: it is refused before the
+        // model is resolved or priced, so an escape attempt reads the same whatever it names.
+        let route = match exact_path(handler) {
+            Some(exact) => {
+                PassthroughRoute::configured(&format!("{prefix}{exact}"), methods(handler), false)
+            }
+            None => PassthroughRoute::configured(prefix, methods(handler), true),
+        }
+        .map_err(|_| AppError::Internal("the provider route is not valid"))?;
+        suffix_of(&route, &req.path).map_err(|_| AppError::NotFound)?;
+        metered_or_refused(handler, req)?;
         let snapshot = self.p.snapshot.load();
         let model = parser(handler)
             .request_model(&Exchange {
@@ -397,11 +425,10 @@ impl PassthroughService {
             Resolution::NotFound => return Err(AppError::ModelNotFound),
         };
         let row = group_row(&snapshot, principal, resolved.group).ok_or(AppError::ModelNotFound)?;
-        let settings = row
-            .settings
-            .as_ref()
-            .ok_or(AppError::ModelUnavailable { group: row.id })?;
-        check_wildcard(&snapshot, principal, row, settings, &resolved)?;
+        if row.settings.is_none() {
+            return Err(AppError::ModelUnavailable { group: row.id });
+        }
+        check_wildcard(&snapshot, principal, row, &resolved)?;
         let deployments = group_deployments(&snapshot, principal, row.id);
         let (deployment, base) =
             deployment_of(&deployments, principal.org, handler).ok_or(AppError::ModelNotFound)?;
@@ -412,33 +439,16 @@ impl PassthroughService {
             );
             return Err(AppError::ModelUnavailable { group: row.id });
         };
+        let model = priced_model(&snapshot, handler, resolved.captured.as_deref(), deployment)?;
         let cloud = takes_deployment_credential(handler)
-            .then(|| {
-                cloud_route(
-                    &snapshot,
-                    handler,
-                    prefix,
-                    resolved.captured.as_deref(),
-                    deployment,
-                    base,
-                    req,
-                )
-            })
+            .then(|| cloud_route(handler, prefix, &model, deployment, base, req))
             .transpose()?
             .map(Arc::new);
         let suffix = req.path.strip_prefix(prefix).unwrap_or_default();
         Ok(PassthroughTarget {
             id: PassthroughEndpointId::new(deployment.id.ulid()),
             org: deployment.owner_org,
-            route: match exact_path(handler) {
-                Some(exact) => PassthroughRoute::configured(
-                    &format!("{prefix}{exact}"),
-                    methods(handler),
-                    false,
-                ),
-                None => PassthroughRoute::configured(prefix, methods(handler), true),
-            }
-            .map_err(|_| AppError::Internal("the provider route is not valid"))?,
+            route,
             base: match (exact_path(handler), &cloud) {
                 (Some(exact), _) => rooted(base, exact),
                 (None, Some(_)) => cloud_base(handler, base, suffix),
@@ -459,6 +469,7 @@ impl PassthroughService {
             group: Some(row.id),
             response_id_fields: Vec::new(),
             cloud,
+            priced_model: Some(model),
         })
     }
 }

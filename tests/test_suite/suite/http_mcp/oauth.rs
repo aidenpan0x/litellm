@@ -1098,6 +1098,66 @@ async fn byok_metadata_and_routes_are_their_own_authorization_server() {
     assert_eq!(resource.body["authorization_servers"], json!([issuer]));
 }
 
+/// Design A.2 g14 (`/.well-known/oauth-authorization-server/{root_path:path}/v1/mcp/oauth`, after
+/// the reference's `byok_prefixed_authorization_server_metadata`): behind a root path, the BYOK
+/// document is published under that root, which is the path of `public_base_url` and never comes
+/// from the request, and names the rooted issuer. Any other root answers 404, as an unknown
+/// server name does.
+#[tokio::test]
+async fn byok_metadata_under_the_public_base_root_path_names_the_rooted_issuer_and_another_root_is_404()
+ {
+    let base = format!("{BASE}/litellm");
+    let (app, _) = app_for(&base, 100, &[]);
+    let issuer = format!("{base}/v1/mcp/oauth");
+    let doc = get(
+        &app,
+        "/.well-known/oauth-authorization-server/litellm/v1/mcp/oauth",
+    )
+    .await;
+    assert_eq!(doc.status, StatusCode::OK, "{}", doc.body);
+    assert_eq!(doc.body["issuer"], issuer);
+    assert_eq!(
+        doc.body["authorization_endpoint"],
+        format!("{issuer}/authorize")
+    );
+    assert_eq!(doc.body["token_endpoint"], format!("{issuer}/token"));
+    assert_eq!(
+        doc.body["code_challenge_methods_supported"],
+        json!(["S256"])
+    );
+    assert_eq!(
+        doc.body["grant_types_supported"],
+        json!(["authorization_code"])
+    );
+    for other in ["other", "litellm/extra", "litellmx"] {
+        let path = format!("/.well-known/oauth-authorization-server/{other}/v1/mcp/oauth");
+        let refused = get(&app, &path).await;
+        let nobody = get(
+            &app,
+            "/.well-known/oauth-authorization-server/nobody-uses-this",
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(answer(&refused), answer(&nobody), "{path}");
+    }
+    // The unrooted form keeps its answer.
+    let bare = get(&app, "/.well-known/oauth-authorization-server/v1/mcp/oauth").await;
+    assert_eq!(bare.status, StatusCode::OK);
+    assert_eq!(bare.body["issuer"], issuer);
+
+    // A base without a path has no root: the rooted form is an unknown name.
+    let (rootless, _) = app_for(BASE, 100, &[]);
+    let path = "/.well-known/oauth-authorization-server/litellm/v1/mcp/oauth";
+    let refused = get(&rootless, path).await;
+    let nobody = get(
+        &rootless,
+        "/.well-known/oauth-authorization-server/nobody-uses-this",
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{path}");
+    assert_eq!(answer(&refused), answer(&nobody), "{path}");
+}
+
 #[tokio::test]
 async fn byok_flow_requires_a_login_session_and_answers_token_errors_as_rfc6749() {
     let (app, _) = app_for(BASE, 100, &[]);
@@ -1315,6 +1375,171 @@ async fn a_server_that_is_not_bridged_keeps_the_aggregate_connection_flow() {
     let reply = call(&app, "GET", &authorize, PEER, &[SESSION], None).await;
     assert_eq!(location(&reply).path(), "/authorize/flow");
     assert!(reply.headers.get("set-cookie").is_some());
+}
+
+/// The served form of the legacy `POST /v1/mcp/server/{server_id}/oauth-user-credential`
+/// (appendix A.2 g14, design 8.10.12 and 8.11.5): the user's own OAuth credential for a server is
+/// obtained through the connection flow, `POST /authorize/connect` sending the browser to the
+/// server's authorization server and `GET /callback` storing the credential from its answer. The
+/// upstream authorization server is the `Upstream` script (vendor boundary).
+#[tokio::test]
+async fn connect_and_callback_store_the_users_own_server_credential_only_for_the_flow_that_started_it()
+ {
+    let user = UserId::new(Ulid::new());
+    let (app, rig) = app_over_teams(
+        rig(),
+        BASE,
+        100,
+        &[],
+        LoggedIn(user),
+        None,
+        vec![team("platform")],
+    );
+    let server = McpServerId::new(Ulid::new());
+    rig.upstream.needs.lock().unwrap().push(server);
+    let client = register_client(&app).await;
+    let started = call(
+        &app,
+        "GET",
+        &authorize_path("/authorize", &client),
+        PEER,
+        &[SESSION],
+        None,
+    )
+    .await;
+    let cookie = flow_cookie_header(&started);
+    let page = call(
+        &app,
+        "GET",
+        "/authorize/flow",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    let html = String::from_utf8_lossy(&page.raw).into_owned();
+    assert!(html.contains("/authorize/connect"), "{html}");
+    assert!(html.contains(&server.to_string()), "{html}");
+    assert!(html.contains("needs authorization"), "{html}");
+
+    let connect_form = |server: &str| {
+        (
+            "application/x-www-form-urlencoded",
+            format!("csrf=c&server={server}"),
+        )
+    };
+    // Without the flow handle, without a server, or for a server the flow does not list, the
+    // connection is refused and the upstream is never asked to start.
+    let no_handle = call(
+        &app,
+        "POST",
+        "/authorize/connect",
+        PEER,
+        &[SESSION],
+        Some(connect_form(&server.to_string())),
+    )
+    .await;
+    assert_eq!(no_handle.status, StatusCode::FORBIDDEN);
+    let no_server = call(
+        &app,
+        "POST",
+        "/authorize/connect",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        Some(("application/x-www-form-urlencoded", "csrf=c".to_owned())),
+    )
+    .await;
+    assert_eq!(no_server.status, StatusCode::BAD_REQUEST);
+    let unlisted = call(
+        &app,
+        "POST",
+        "/authorize/connect",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        Some(connect_form(&McpServerId::new(Ulid::new()).to_string())),
+    )
+    .await;
+    assert_eq!(unlisted.status, StatusCode::FORBIDDEN);
+    assert!(rig.upstream.started.lock().unwrap().is_empty());
+
+    // The flow's own server: the browser goes to the upstream with a state the gateway parked.
+    let connected = call(
+        &app,
+        "POST",
+        "/authorize/connect",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        Some(connect_form(&server.to_string())),
+    )
+    .await;
+    assert_eq!(
+        connected.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        connected.body
+    );
+    let upstream = location(&connected);
+    assert_eq!(upstream.host_str(), Some("idp.example.test"));
+    let state = query(&upstream, "state").unwrap();
+    assert_eq!(
+        *rig.upstream.started.lock().unwrap(),
+        [(server, state.clone())]
+    );
+
+    // The callback stores nothing without the session, nor for a state this flow never started.
+    let callback = format!("/callback?code=upstream-code&state={state}");
+    let stranger = get(&app, &callback).await;
+    assert_eq!(stranger.status, StatusCode::FORBIDDEN);
+    let forged = call(
+        &app,
+        "GET",
+        "/callback?code=upstream-code&state=up-state-forged",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(forged.status, StatusCode::BAD_REQUEST);
+    assert!(rig.upstream.completed.lock().unwrap().is_empty());
+
+    // The upstream's answer for the parked state stores the user's credential and returns the
+    // browser to the connection page, which now shows the server connected.
+    let back = call(
+        &app,
+        "GET",
+        &callback,
+        PEER,
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.body);
+    assert_eq!(location(&back).path(), "/authorize/flow");
+    assert_eq!(*rig.upstream.completed.lock().unwrap(), [server]);
+    let page = call(
+        &app,
+        "GET",
+        "/authorize/flow",
+        PEER,
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    let html = String::from_utf8_lossy(&page.raw).into_owned();
+    assert!(html.contains("(connected)"), "{html}");
+
+    // The state is spent: a replayed callback stores nothing more.
+    let replay = call(
+        &app,
+        "GET",
+        &callback,
+        PEER,
+        &[("cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::BAD_REQUEST);
+    assert_eq!(rig.upstream.completed.lock().unwrap().len(), 1);
 }
 
 // ---------------------------------------------------------------------------------------------

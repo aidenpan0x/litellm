@@ -62,6 +62,7 @@ use litellm_app::router::smart::adaptive::AdaptiveAccumulator;
 use litellm_app::router::smart::admin::{RouterProfileAdmin, RouterRoutingTest};
 use litellm_app::router::smart::insight::RouterProfileInsight;
 use litellm_app::router::smart::shadow_evals::ShadowEvalAdmin;
+use litellm_app::sandbox::session::DEFAULT_SESSION_TTL;
 use litellm_app::sandbox::{
     HarnessTurns, SandboxBilling, SessionConfig, SessionParts, SessionService,
 };
@@ -497,6 +498,8 @@ pub(crate) struct AdminParts<'a> {
     pub(crate) smart: Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
     /// How long a routing test lets the router (its classifier calls included) take.
     pub(crate) test_routing_timeout: Duration,
+    /// The longest a harness session lives; no sandbox profile may promise longer.
+    pub(crate) harness_session_ttl: Duration,
 }
 
 /// What the beta header catalog management routes need besides the pools.
@@ -563,6 +566,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         seats,
         smart,
         test_routing_timeout,
+        harness_session_ttl,
     } = parts;
     let resource_routes = platform_resource_routes(identity, pools, &team_sealer);
     let tools = Arc::new(
@@ -623,6 +627,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         Arc::new(SandboxProfileService::new(
             PgSandboxProfileRepo::new(pools),
             UlidGen,
+            harness_session_ttl,
         )),
         identity.edge(),
     );
@@ -890,6 +895,12 @@ pub(crate) async fn runner_client(
 }
 
 /// What the harness session service is assembled from.
+/// The longest a harness session lives: `harness.session_ttl`, or the default. Sessions and
+/// sandbox profile writes are held to this one value.
+pub(crate) fn harness_session_ttl(cfg: &BootstrapConfig) -> Duration {
+    cfg.harness.session_ttl().unwrap_or(DEFAULT_SESSION_TTL)
+}
+
 pub(crate) struct HarnessParts<'a> {
     pub(crate) cfg: &'a BootstrapConfig,
     pub(crate) pools: &'a PgPools,
@@ -924,7 +935,7 @@ pub(crate) async fn harness_service(
             .harness
             .heartbeat_timeout()
             .unwrap_or(defaults.heartbeat_timeout),
-        max_ttl: cfg.harness.session_ttl().unwrap_or(defaults.max_ttl),
+        max_ttl: harness_session_ttl(cfg),
         ..defaults
     };
     tracing::info!(
@@ -1024,6 +1035,7 @@ where
     let service = AgentService::new(
         AgentDeps {
             repo: PgAgentRepo::new(pools, SystemTeamSealer::new(sealer, snapshot.clone())),
+            grants: Arc::new(PgAgentGrants::new(pools)),
             outbound: HttpAgentOutbound::new(Arc::new(http.clone()), cfg.http.private_networks()),
             credentials: SnapshotAgentCredentials::new(
                 Arc::clone(credentials),
@@ -1142,10 +1154,14 @@ pub(crate) async fn cache_backends(parts: CacheParts<'_>) -> Result<CacheBackend
     );
     let section = &parts.cfg.cache;
     let l2 = match &section.object {
-        None => L2Store::Redis(litellm_infra_redis::RedisCache::new(
-            parts.redis.clone(),
-            parts.keys.clone(),
-        )),
+        None => {
+            let redis =
+                litellm_infra_redis::RedisCache::new(parts.redis.clone(), parts.keys.clone());
+            L2Store::Redis(match section.write_batch() {
+                Some(batch) => redis.with_write_batch(batch),
+                None => redis,
+            })
+        }
         Some(object) => object_store(object, &egress, &clock, parts.resolver).await?,
     };
     let semantic = match &section.semantic {
@@ -1274,6 +1290,7 @@ async fn object_store(
                         tenant,
                         client,
                         &reference(resolver, secret).await?,
+                        litellm_infra_cloud_auth::azure::AzureCloud::Public,
                     )
                 }
                 _ => litellm_infra_cloud_auth::azure::AzureAuth::default_chain(),
@@ -1335,14 +1352,14 @@ async fn semantic_store(
 }
 
 impl litellm_ports::cache_admin::TeamFlush for L2Store {
-    /// The object stores are flushed here; Redis keys are retired by the base cache admin, so a
-    /// Redis L2 has nothing left to remove in this layer.
+    /// The object stores are flushed here; Redis keys are retired by the base cache admin (behind
+    /// the namespace fence), so a Redis L2 only drops the writes this instance still buffers.
     fn flush_team<'a>(
         &'a self,
         team: litellm_domain::ids::TeamId,
     ) -> BoxFuture<'a, Result<u64, litellm_ports::cache::CacheError>> {
         match self {
-            L2Store::Redis(_) => Box::pin(std::future::ready(Ok(0))),
+            L2Store::Redis(store) => Box::pin(std::future::ready(Ok(store.forget_team(team)))),
             L2Store::S3(store) => store.flush_team(team),
             L2Store::Gcs(store) => store.flush_team(team),
             L2Store::AzureBlob(store) => store.flush_team(team),
@@ -1351,6 +1368,18 @@ impl litellm_ports::cache_admin::TeamFlush for L2Store {
 }
 
 impl CacheBackends {
+    /// The Redis L2 whose write buffer must be flushed periodically and at shutdown, when
+    /// `[cache.redis_batch]` is set.
+    pub(crate) fn write_flusher(
+        &self,
+        cfg: &crate::config::BootstrapConfig,
+    ) -> Option<litellm_infra_redis::RedisCache> {
+        match (&*self.l2, cfg.cache.write_batch()) {
+            (L2Store::Redis(store), Some(_)) => Some(store.clone()),
+            _ => None,
+        }
+    }
+
     /// The layers a team flush must clear besides the Redis keys: the object store L2 and the
     /// semantic vectors.
     pub(crate) fn flush_layers(&self) -> Vec<Arc<dyn litellm_ports::cache_admin::TeamFlush>> {
@@ -1367,13 +1396,16 @@ impl CacheBackends {
 
 impl litellm_ports::cache_admin::KeyDelete for L2Store {
     /// An object store L2 removes the entry here; for a Redis L2 the base cache admin has
-    /// already removed it.
+    /// already removed it (behind the key fence), and the write this instance buffers is dropped.
     fn delete_key<'a>(
         &'a self,
         k: &'a litellm_ports::cache::CacheKey,
     ) -> BoxFuture<'a, Result<(), litellm_ports::cache::CacheError>> {
         match self {
-            L2Store::Redis(_) => Box::pin(std::future::ready(Ok(()))),
+            L2Store::Redis(store) => {
+                store.forget_key(k);
+                Box::pin(std::future::ready(Ok(())))
+            }
             L2Store::S3(store) => store.delete_key(k),
             L2Store::Gcs(store) => store.delete_key(k),
             L2Store::AzureBlob(store) => store.delete_key(k),

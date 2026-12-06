@@ -5,16 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use litellm_app::admin::failure::AdminFailure;
 use litellm_app::admin::models::{DeploymentPatch, GroupPatch, ProbeTarget};
+use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::ids::ModelGroupId;
-use litellm_domain::router::policy::{DeploymentParams, Endpoint};
+use litellm_domain::router::policy::{DeploymentParams, Endpoint, FailedJobBilling};
 use litellm_domain::usage::detail::EndpointFamily;
 use litellm_test_suite::http_fixture::HttpFixture;
 use rust_decimal::Decimal;
 use serde_json::json;
 use ulid::Ulid;
 
-use super::model_rig::{Rig, deployment_draft, group_draft, url};
+use super::model_rig::{Rig, VIDEO_MODEL, deployment_draft, group_draft, url};
 
 fn paths(failure: &AdminFailure) -> Vec<String> {
     match failure {
@@ -412,6 +413,38 @@ async fn ptu_and_tpm_must_be_positive_and_schema_check_maps_to_validation() {
     );
 }
 
+/// Ruling 132: a declared realtime transcription model without a price is refused at write.
+#[tokio::test]
+async fn realtime_transcription_model_without_price_is_validation_error() {
+    let unpriced = Rig::new("models_transcription_unpriced", false).await;
+    let group = unpriced.group(&unpriced.root, None, "global").await;
+    let mut draft = deployment_draft(group.id, "https://api.example.com");
+    draft.params = DeploymentParams {
+        realtime_transcription_models: BTreeSet::from(["gpt-4o-transcribe".to_owned()]),
+        ..DeploymentParams::default()
+    };
+    let refused = unpriced
+        .models
+        .create_deployment(&unpriced.root, draft.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        paths(&refused)
+            .iter()
+            .any(|path| path == "params.realtime_transcription_models"),
+        "{:?}",
+        paths(&refused)
+    );
+    let priced = Rig::new("models_transcription_priced", true).await;
+    let group = priced.group(&priced.root, None, "global").await;
+    draft.group = group.id;
+    priced
+        .models
+        .create_deployment(&priced.root, draft)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn extra_endpoint_without_price_is_validation_error() {
     let unpriced = Rig::new("models_unpriced", false).await;
@@ -708,6 +741,38 @@ async fn delete_global_group_referenced_by_fallback_is_refused() {
             .await
             .unwrap_err(),
         AdminFailure::NotFound
+    );
+}
+
+/// Design §8.3 and §8.23.18, ruling 126: a group a budget chain names is referenced like one any
+/// other chain names; the chain round-trips through the fallbacks resource.
+#[tokio::test]
+async fn delete_group_named_only_by_a_budget_chain_is_refused() {
+    let rig = Rig::new("models_delete_budget_fallback", false).await;
+    let primary = rig.group(&rig.root, None, "primary").await;
+    let backup = rig.group(&rig.root, None, "backup").await;
+    let draft = litellm_app::admin::routing::FallbackDraft {
+        budget: vec![litellm_app::admin::routing::GroupRef::Name(
+            "backup".to_owned(),
+        )],
+        ..Default::default()
+    };
+    let (chains, _) = rig
+        .routing
+        .put_fallbacks(&rig.root, primary.id, 1, draft)
+        .await
+        .unwrap();
+    assert_eq!(chains.budget, vec![backup.id]);
+    assert!(chains.generic.is_empty());
+    assert_eq!(
+        rig.models
+            .delete_group(&rig.root, backup.id)
+            .await
+            .unwrap_err(),
+        AdminFailure::CascadeConflict {
+            kind: "fallback".to_owned(),
+            count: 1
+        }
     );
 }
 
@@ -1082,4 +1147,64 @@ async fn a_stored_routing_policy_that_no_longer_validates_blocks_group_edits_wit
     assert!(
         matches!(&failure, AdminFailure::Validation { fields } if fields[0].reason.contains("lar1 thresholds"))
     );
+}
+
+/// A video deployment must declare `failed_job_billing` (user ruling 76): an exact deployment of a
+/// model priced for video seconds, and a wildcard deployment whose adapter serves video jobs. A
+/// wildcard deployment of an adapter without video, and a declared one, are accepted.
+#[tokio::test]
+async fn video_deployment_without_failed_job_billing_is_validation_error() {
+    let rig = Rig::new("models_video_billing", false).await;
+    let declared = DeploymentParams {
+        failed_job_billing: Some(FailedJobBilling::Charged),
+        ..DeploymentParams::default()
+    };
+    let exact = rig.group(&rig.root, None, "video").await;
+    let mut draft = deployment_draft(exact.id, "https://api.example.com");
+    draft.upstream_model = VIDEO_MODEL.to_owned();
+    assert_eq!(
+        paths(
+            &rig.models
+                .create_deployment(&rig.root, draft.clone())
+                .await
+                .unwrap_err()
+        ),
+        ["params.failed_job_billing"]
+    );
+    draft.params = declared.clone();
+    rig.models
+        .create_deployment(&rig.root, draft)
+        .await
+        .unwrap();
+
+    let mut wildcard_group = group_draft(None, "openai/*");
+    wildcard_group.kind = ModelGroupKind::Wildcard;
+    wildcard_group.wildcard = Some(WildcardPolicy::default());
+    let wildcard = rig
+        .models
+        .create_group(&rig.root, wildcard_group)
+        .await
+        .unwrap();
+    let mut draft = deployment_draft(wildcard.id, "https://api.example.com");
+    draft.upstream_model = "{capture}".to_owned();
+    assert_eq!(
+        paths(
+            &rig.models
+                .create_deployment(&rig.root, draft.clone())
+                .await
+                .unwrap_err()
+        ),
+        ["params.failed_job_billing"]
+    );
+    let mut without_video = draft.clone();
+    without_video.provider = "ollama".to_owned();
+    rig.models
+        .create_deployment(&rig.root, without_video)
+        .await
+        .unwrap();
+    draft.params = declared;
+    rig.models
+        .create_deployment(&rig.root, draft)
+        .await
+        .unwrap();
 }

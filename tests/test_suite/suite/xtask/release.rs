@@ -8,12 +8,14 @@ use ::xtask::parity::ratchet::load_rc_report;
 use ::xtask::parity::results::{Run, SkipRow, TestOutcome};
 use ::xtask::parity::rows::{Row, RowId, RowStatus};
 use ::xtask::release::{
-    CARGO_STATIC, Context, LiveDebt, OPPORTUNISTIC_REASON, Report, SKIPPED_FILE, Stage,
-    StageResult, TEST_MODE_VARIABLE, Totals, XTASK_STATIC, check_cleanup_attestation,
-    check_drill_records, check_skipped, check_test_args, child_command, cutover,
-    drill_records_stage, interpreter_violation, live_debts_findings, live_debts_stage,
-    load_live_debts, parity_stage, parse_live_debts, path_has_python, plan, preconditions,
-    remove_stale_skipped, sdk_lock_versions, workspace_version_is_ga, write_report,
+    CARGO_STATIC, Context, LiveDebt, OPPORTUNISTIC_REASON, REPLAY_SAMPLE_REASON_PREFIX, Report,
+    SKIPPED_FILE, Stage, StageResult, TEST_MODE_VARIABLE, Totals, XTASK_STATIC,
+    check_cleanup_attestation, check_drill_records, check_skipped, check_test_args, child_command,
+    coverage_report_command, cutover, drill_records_stage, interpreter_violation,
+    live_debts_findings, live_debts_stage, live_skip_findings, load_live_debts, parity_stage,
+    parse_live_debts, parse_show_env, path_has_python, plan, post_cutover_check, preconditions,
+    remove_stale_skipped, sdk_lock_versions, strict_run_commands, workspace_version_is_ga,
+    write_report,
 };
 use ::xtask::replay::scan_bytes;
 use ::xtask::repo::tip_valid;
@@ -173,6 +175,116 @@ fn mode_variable_is_forced_to_release_for_children() {
     assert_eq!(forced[0].1, Some(std::ffi::OsStr::new("release")));
 }
 
+/// Lines as `cargo llvm-cov show-env` 0.8.2 prints them (the rustflags joined by U+001F).
+const SHOW_ENV_SAMPLE: &str = "LLVM_PROFILE_FILE='/w/target/merge-final-%p-%11m.profraw'\n\
+__CARGO_LLVM_COV_RUSTC_WRAPPER=1\n\
+__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS='-C\u{1f}instrument-coverage\u{1f}--cfg=coverage'\n\
+RUSTC_WRAPPER=/h/.cargo/bin/cargo-llvm-cov\n\
+CARGO_LLVM_COV_TARGET_DIR=/w/target\n\
+QUOTED='it'\\''s'\\!\n";
+
+#[test]
+fn show_env_values_are_read_as_shell_words() {
+    let env = parse_show_env(SHOW_ENV_SAMPLE).unwrap();
+    let value = |key: &str| {
+        env.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(env.len(), 6);
+    assert_eq!(
+        value("LLVM_PROFILE_FILE"),
+        Some("/w/target/merge-final-%p-%11m.profraw")
+    );
+    assert_eq!(
+        value("__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS"),
+        Some("-C\u{1f}instrument-coverage\u{1f}--cfg=coverage")
+    );
+    assert_eq!(value("RUSTC_WRAPPER"), Some("/h/.cargo/bin/cargo-llvm-cov"));
+    assert_eq!(value("QUOTED"), Some("it's!"));
+    for bad in [
+        "NO_EQUALS_SIGN",
+        "=value",
+        "OPEN='unterminated",
+        "TRAILING=\\",
+    ] {
+        assert!(parse_show_env(bad).is_err(), "{bad}");
+    }
+}
+
+fn args_of(command: &Command) -> Vec<String> {
+    command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn carries_env(command: &Command, env: &[(String, String)]) -> bool {
+    let set: Vec<(String, String)> = command
+        .get_envs()
+        .filter_map(|(name, value)| {
+            value.map(|value| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+        })
+        .collect();
+    env.iter().all(|pair| set.contains(pair))
+        && set.contains(&(TEST_MODE_VARIABLE.to_owned(), "release".to_owned()))
+}
+
+#[test]
+fn the_strict_run_builds_every_workspace_bin_instrumented_next_to_the_suite() {
+    let env = parse_show_env(SHOW_ENV_SAMPLE).unwrap();
+    let commands = strict_run_commands(Path::new("."), &env);
+    let unstripped = ["--config", "profile.release.strip=false"];
+    assert_eq!(
+        args_of(&commands.clean),
+        ["llvm-cov", "clean", "--workspace"]
+    );
+    let bins = args_of(&commands.bins);
+    assert_eq!(bins[..4], ["build", "--release", "--workspace", "--bins"]);
+    assert_eq!(bins[4..], unstripped);
+    let test = ["test", "--release", "--test", "test_suite"];
+    let run = args_of(&commands.run);
+    assert_eq!(run[..4], test);
+    assert_eq!(run[4..], unstripped);
+    let list = args_of(&commands.list);
+    assert_eq!(list[..6], run[..]);
+    assert_eq!(list[6..], ["--", "--list"]);
+    // One target directory for all: the bins land next to the test executable that spawns them.
+    for command in [
+        &commands.clean,
+        &commands.bins,
+        &commands.list,
+        &commands.run,
+    ] {
+        assert_eq!(command.get_program(), "cargo");
+        assert!(carries_env(command, &env), "{:?}", args_of(command));
+        assert!(
+            !args_of(command)
+                .iter()
+                .any(|arg| arg.starts_with("--target-dir")),
+            "{:?}",
+            args_of(command)
+        );
+    }
+    let report = coverage_report_command(Path::new("."), &env);
+    assert_eq!(
+        args_of(&report),
+        [
+            "llvm-cov",
+            "report",
+            "--release",
+            "--json",
+            "--summary-only"
+        ]
+    );
+    assert!(carries_env(&report, &env));
+}
+
 fn path_with_interpreter(case: &str, name: &str) -> OsString {
     let dir = dist_dir(case).unwrap();
     for entry in std::fs::read_dir(&dir).unwrap().flatten() {
@@ -254,6 +366,30 @@ fn artifacts_with_an_invalid_source_tip_are_refused() {
 }
 
 #[test]
+fn records_on_the_bumped_rc_tip_stay_valid_and_records_from_before_the_bump_are_stale() {
+    let dir = repo("release_tip_after_version_bump");
+    let before_bump = commit(
+        &dir,
+        "Cargo.toml",
+        "[workspace.package]\nversion = \"0.9.0\"\n",
+    );
+    let rc_tip = commit(
+        &dir,
+        "Cargo.toml",
+        "[workspace.package]\nversion = \"1.0.0\"\n",
+    );
+    commit(&dir, "docs/release/drills/2027-01-20.toml", "drill");
+    commit(
+        &dir,
+        "docs/bench/results/2027-01-21/verdict.toml",
+        "verdict",
+    );
+    let head = commit(&dir, "docs/release/cleanup-attestation.toml", "attested");
+    assert!(tip_valid(&dir, &rc_tip, &head).unwrap());
+    assert!(!tip_valid(&dir, &before_bump, &head).unwrap());
+}
+
+#[test]
 fn dirty_tree_is_refused_in_cutover_profile() {
     let dir = repo("release_dirty_tree");
     commit(&dir, "crates/a/src/lib.rs", "one");
@@ -270,6 +406,85 @@ fn dirty_tree_is_refused_in_cutover_profile() {
     assert_eq!(outcome.stage, Stage::Preconditions);
     assert!(!outcome.ok);
     assert!(outcome.detail.contains("dirty"), "{}", outcome.detail);
+}
+
+/// A clean checkout whose workspace (and so `litellm-client`, which takes the workspace version)
+/// is at `version` and whose admin OpenAPI document speaks `/admin/v<api>`.
+fn release_checkout(case: &str, version: &str, api: u64) -> PathBuf {
+    let dir = repo(case);
+    commit(
+        &dir,
+        "Cargo.toml",
+        &format!("[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"{version}\"\n"),
+    );
+    commit(
+        &dir,
+        ::xtask::openapi_client::DEFAULT_SPEC,
+        &format!(
+            "{{\"openapi\": \"3.1.0\", \"paths\": {{\"/admin/v{api}/keys\": {{}}, \"/admin/v{api}/teams/{{id}}\": {{}}}}}}"
+        ),
+    );
+    dir
+}
+
+/// Plan P12 Task 39b (D11, P11 OD-12): `release-gate --profile cutover` refuses while
+/// `release-check` would still print the `0.y.z` pre-release note. The Preconditions stage fails
+/// naming the pre-release client, and the cutover condition `version_ga` is false.
+#[test]
+fn cutover_precondition_fails_while_the_client_version_is_pre_1_0() {
+    let dir = release_checkout("release_cutover_pre_1_0", "0.9.4", 1);
+    let outcome = preconditions(&context(dir.clone(), Profile::Cutover));
+    assert_eq!(outcome.stage, Stage::Preconditions);
+    assert!(!outcome.ok);
+    assert!(
+        outcome.detail.contains("0.9.4") && outcome.detail.contains("pre-release"),
+        "the precondition names the pre-release client: {}",
+        outcome.detail
+    );
+    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    assert!(!workspace_version_is_ga(&manifest).unwrap());
+    let stages: Vec<StageResult> = plan(Profile::Cutover)
+        .into_iter()
+        .map(|stage| StageResult {
+            stage,
+            ok: stage != Stage::Preconditions,
+            detail: String::new(),
+        })
+        .collect();
+    let state = cutover(&stages, &[], false);
+    assert!(!state.all_green());
+    assert_eq!(state.failing(), ["python_free_path", "version_ga"]);
+}
+
+/// The other half of Task 39b: from 1.0.0 on the client major must equal the `/admin/v<N>` major.
+/// A client at the API's major raises no client finding in the cutover Preconditions; a client at
+/// another major is refused there like a pre-release one.
+#[test]
+fn cutover_precondition_passes_when_client_major_equals_the_admin_api_major() {
+    let agreeing = preconditions(&context(
+        release_checkout("release_cutover_client_agrees", "1.0.0", 1),
+        Profile::Cutover,
+    ));
+    assert!(
+        !agreeing.detail.contains("litellm-client"),
+        "a client at the API major raises no client finding: {}",
+        agreeing.detail
+    );
+    let manifest = "[workspace.package]\nversion = \"1.0.0\"\n";
+    assert!(workspace_version_is_ga(manifest).unwrap());
+
+    let disagreeing = preconditions(&context(
+        release_checkout("release_cutover_client_disagrees", "2.0.0", 1),
+        Profile::Cutover,
+    ));
+    assert!(!disagreeing.ok);
+    assert!(
+        disagreeing
+            .detail
+            .contains("client major 2 differs from the API path major 1"),
+        "a client at another major is refused: {}",
+        disagreeing.detail
+    );
 }
 
 fn sample_report() -> Report {
@@ -396,9 +611,9 @@ mod cutover_state {
 
     #[test]
     fn cutover_profile_fails_while_any_row_is_open() {
-        let green = cutover(&all_stages_ok(), &[], true, true);
+        let green = cutover(&all_stages_ok(), &[], true);
         assert!(green.all_green(), "{:?}", green.failing());
-        let open = cutover(&all_stages_ok(), &["A1:x".to_owned()], true, true);
+        let open = cutover(&all_stages_ok(), &["A1:x".to_owned()], true);
         assert!(!open.no_open_rows);
         assert_eq!(open.failing(), ["no_open_rows"]);
         let mut stages = all_stages_ok();
@@ -407,7 +622,7 @@ mod cutover_state {
                 s.ok = false;
             }
         }
-        let parity_failed = cutover(&stages, &[], true, true);
+        let parity_failed = cutover(&stages, &[], true);
         assert!(!parity_failed.no_open_rows && !parity_failed.artifacts_valid);
     }
 
@@ -425,30 +640,42 @@ mod cutover_state {
         ] {
             let mut stages = all_stages_ok();
             stages.retain(|s| s.stage != failing_stage);
-            let state = cutover(&stages, &[], true, true);
+            let state = cutover(&stages, &[], true);
             assert_eq!(state.failing(), [condition], "{failing_stage:?}");
         }
-        assert_eq!(cutover(&[], &[], true, true).failing().len(), 8);
+        assert_eq!(cutover(&[], &[], true).failing().len(), 8);
         assert_eq!(
-            cutover(&all_stages_ok(), &[], false, true).failing(),
+            cutover(&all_stages_ok(), &[], false).failing(),
             ["version_ga"]
-        );
-        assert_eq!(
-            cutover(&all_stages_ok(), &[], true, false).failing(),
-            ["cleanup_attested"]
         );
     }
 
     #[test]
-    fn cutover_profile_fails_without_a_cleanup_attestation() {
+    fn cutover_conditions_do_not_include_the_cleanup_attestation() {
+        let green = cutover(&all_stages_ok(), &[], true);
+        assert!(green.all_green(), "{:?}", green.failing());
+        assert!(
+            green
+                .items()
+                .iter()
+                .all(|(name, _)| *name != "cleanup_attested")
+        );
+    }
+
+    #[test]
+    fn post_cutover_check_blocks_without_a_complete_cleanup_attestation() {
         assert!(check_cleanup_attestation(ATTESTED).is_ok());
         assert!(check_cleanup_attestation("").is_err());
         assert!(check_cleanup_attestation("expected = []\n").is_err());
-        let shipped =
-            std::fs::read_to_string(workspace_root().join("docs/release/cleanup-attestation.toml"))
-                .unwrap();
-        let err = check_cleanup_attestation(&shipped).unwrap_err().to_string();
+        let err = post_cutover_check(&workspace_root())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("no environment has been attested"), "{err}");
+        let root = dist_dir("release_post_cutover_check").unwrap();
+        assert!(post_cutover_check(&root).is_err(), "no attestation file");
+        std::fs::create_dir_all(root.join("docs/release")).unwrap();
+        std::fs::write(root.join("docs/release/cleanup-attestation.toml"), ATTESTED).unwrap();
+        post_cutover_check(&root).unwrap();
     }
 
     #[test]
@@ -507,16 +734,18 @@ mod cutover_state {
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
         assert!(json["cutover"].is_null());
-        report.cutover = Some(cutover(&all_stages_ok(), &["A1:y".to_owned()], true, false));
+        report.cutover = Some(cutover(&all_stages_ok(), &["A1:y".to_owned()], false));
         write_report(&report, &dir).unwrap();
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
-        assert_eq!(json["cutover"].as_object().unwrap().len(), 10);
+        assert_eq!(json["cutover"].as_object().unwrap().len(), 9);
         assert_eq!(json["cutover"]["no_open_rows"], false);
-        assert_eq!(json["cutover"]["cleanup_attested"], false);
+        assert_eq!(json["cutover"]["version_ga"], false);
+        assert!(json["cutover"].get("cleanup_attested").is_none());
         assert_eq!(json["cutover"]["gates_green"], true);
         let markdown = std::fs::read_to_string(dir.join("report.md")).unwrap();
-        assert!(markdown.contains("- cleanup_attested: FAILED"));
+        assert!(markdown.contains("- version_ga: FAILED"));
+        assert!(!markdown.contains("cleanup_attested"));
     }
 }
 
@@ -739,6 +968,96 @@ fn live_debt_ids_must_exist_in_the_test_list() {
     assert_eq!(found[0].rule, ParityRule::R3EvidenceMissing);
 }
 
+/// One run that lists `listed`, all ok, with one skip row `(id, reason)`.
+fn artifact_with_skip(listed: &[&str], id: &str, reason: &str) -> RunArtifact {
+    RunArtifact {
+        run: Run {
+            listed: listed.iter().map(|test| (*test).to_owned()).collect(),
+            outcomes: listed
+                .iter()
+                .map(|test| ((*test).to_owned(), TestOutcome::Ok))
+                .collect(),
+            skipped: vec![SkipRow {
+                test: id.to_owned(),
+                reason: reason.to_owned(),
+            }],
+        },
+        started_at: Timestamp::from_second(1_800_000_000).unwrap(),
+        source_tip: "tip".to_owned(),
+        tip_valid: true,
+    }
+}
+
+#[test]
+fn a_skip_row_under_an_id_that_is_not_the_libtest_id_is_a_blocking_finding() {
+    const TEST: &str = "infra_redis::client::cluster_keys_with_same_tag_land_in_one_slot";
+    let debts = [debt(TEST, "")];
+    let runs = [artifact_with_skip(
+        &[TEST],
+        "infra_redis::cluster_keys_with_same_tag_land_in_one_slot",
+        "missing: LITELLM_TEST_REDIS_CLUSTER_URLS",
+    )];
+    for profile in [Profile::Rc, Profile::Cutover] {
+        assert!(live_debts_findings(&debts, &runs, &[], profile).is_empty());
+    }
+    let found = live_skip_findings(&debts, &runs);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].rule, ParityRule::R5Orphan);
+    assert!(found[0].blocking);
+    assert!(
+        found[0]
+            .detail
+            .contains("`infra_redis::cluster_keys_with_same_tag_land_in_one_slot`"),
+        "{}",
+        found[0].detail
+    );
+}
+
+#[test]
+fn an_opportunistic_or_replay_skip_under_an_unlisted_id_is_a_blocking_finding() {
+    for reason in [
+        OPPORTUNISTIC_REASON.to_owned(),
+        format!("{REPLAY_SAMPLE_REASON_PREFIX}s: replay/openai/chat/stream"),
+    ] {
+        let runs = [artifact_with_skip(&["a::one"], "one", &reason)];
+        let found = live_skip_findings(&[], &runs);
+        assert_eq!(found.len(), 1, "{reason}: {found:?}");
+        assert!(found[0].blocking, "{reason}");
+    }
+}
+
+#[test]
+fn a_live_skip_of_a_listed_test_without_a_debt_is_a_blocking_finding() {
+    let runs = [artifact_with_skip(
+        &["a::one", "a::two"],
+        "a::two",
+        "missing: LITELLM_TEST_KEYCLOAK_URL",
+    )];
+    let found = live_skip_findings(&[debt("a::one", "")], &runs);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].rule, ParityRule::R5Orphan);
+    assert!(found[0].blocking);
+    assert!(
+        found[0].detail.contains("matches no debt"),
+        "{}",
+        found[0].detail
+    );
+    assert!(live_skip_findings(&[debt("a::two", "")], &runs).is_empty());
+}
+
+#[test]
+fn opportunistic_and_replay_sample_skips_of_listed_tests_need_no_debt() {
+    for reason in [
+        OPPORTUNISTIC_REASON.to_owned(),
+        format!("{REPLAY_SAMPLE_REASON_PREFIX}s: replay/openai/chat/stream"),
+        format!("{REPLAY_SAMPLE_REASON_PREFIX}: replay/bridges/b6/thinking_to_reasoning"),
+    ] {
+        let runs = [artifact_with_skip(&["a::one"], "a::one", &reason)];
+        let found = live_skip_findings(&[], &runs);
+        assert!(found.is_empty(), "{reason}: {found:?}");
+    }
+}
+
 #[test]
 fn a_waived_debt_needs_a_matching_waiver_record() {
     let runs = [artifact_with("a::one", true, true, true)];
@@ -792,7 +1111,10 @@ fn live_debt_stage_with_an_empty_current_run_reports_every_debt_and_blocks_only_
         );
         assert_eq!(outcome.stage, Stage::LiveDebts);
         assert_eq!(outcome.ok, ok, "{profile:?}");
-        assert_eq!(outcome.detail, format!("{total} debts, {total} unpaid"));
+        assert_eq!(
+            outcome.detail,
+            format!("{total} debts, {total} unpaid, 0 unaccounted skips")
+        );
     }
 }
 
@@ -819,7 +1141,7 @@ fn live_debt_without_an_owner_or_a_reason_is_refused() {
 fn committed_live_debts_are_transcribed_from_the_register() {
     let root = workspace_root();
     let debts = load_live_debts(&root).unwrap();
-    assert_eq!(debts.len(), 89);
+    assert_eq!(debts.len(), 227);
     let register =
         std::fs::read_to_string(root.join("docs/superpowers/live-acceptance-register.md")).unwrap();
     let missing: Vec<&str> = debts
@@ -833,7 +1155,19 @@ fn committed_live_debts_are_transcribed_from_the_register() {
         .map(|debt| debt.test.as_str())
         .collect();
     assert!(missing.is_empty(), "not in the register: {missing:?}");
-    assert!(debts.iter().all(|debt| debt.waived_by.is_empty()));
+    let waivers = std::fs::read_to_string(root.join("docs/parity/waivers.toml")).unwrap();
+    let unknown_waivers: Vec<&str> = debts
+        .iter()
+        .filter(|debt| {
+            !debt.waived_by.is_empty()
+                && !waivers.contains(&format!("row = \"{}\"", debt.waived_by))
+        })
+        .map(|debt| debt.test.as_str())
+        .collect();
+    assert!(
+        unknown_waivers.is_empty(),
+        "waived by a row that is not in waivers.toml: {unknown_waivers:?}"
+    );
     for debt in &debts {
         assert_names_a_test_of_the_suite(&root, &debt.test);
     }
@@ -858,8 +1192,12 @@ fn assert_names_a_test_of_the_suite(root: &Path, id: &str) {
         .find(|path| path.is_file())
         .unwrap_or_else(|| panic!("{id}: no module file under {}", suite.display()));
     let source = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<&str> = source.lines().map(str::trim).collect();
+    let macro_case = lines
+        .windows(2)
+        .any(|pair| pair[0].ends_with("!(") && pair[1] == format!("{name},"));
     assert!(
-        source.contains(&format!("fn {name}(")),
+        source.contains(&format!("fn {name}(")) || macro_case,
         "{id} names no test of {}",
         file.display()
     );

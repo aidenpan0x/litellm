@@ -238,7 +238,9 @@ impl McpCallError {
 struct Target {
     resolved: ResolvedTool,
     tool_id: McpToolId,
-    price: Option<Money>,
+    /// The per-call price: the tool's row or its server's `*` row, an explicit 0.0 for a free tool
+    /// (§8.10.16, ruling 108).
+    price: Money,
     key: OperationKey,
     version: PriceVersion,
 }
@@ -859,7 +861,15 @@ where
             None => Some(snapshot.global.mcp.prices.as_slice()),
         }
         .unwrap_or_default();
-        let price = price_for(prices, resolved.server, original);
+        // A tool its server prices with no row, not even the server's `*` default, is refused
+        // before anything is admitted or sent (user ruling 71, coordinator ruling 108).
+        let price = price_for(prices, resolved.server, original).map_err(|reason| {
+            tracing::warn!(server = %resolved.server, tool = %tool_id, "mcp_tool_price_missing");
+            crate::request_log::RequestLogContext::with_current(|log| {
+                log.set_tool(resolved.server, original);
+            });
+            McpCallError::Admission(AdmissionFailure::Unboundable(reason))
+        })?;
         Ok(Target {
             resolved,
             tool_id,
@@ -939,7 +949,7 @@ where
                 contract: SettlementContract::PriceContract,
                 charge: ChargePolicy::Billable,
                 bound: UpperBound {
-                    amount: target.price.unwrap_or(Money::ZERO),
+                    amount: target.price,
                     units: Default::default(),
                     price_version: target.version,
                 },
@@ -1404,7 +1414,7 @@ where
         error: Option<ErrorClass>,
         override_cost: Option<Money>,
     ) -> ToolUsage {
-        let reserved = target.price.unwrap_or(Money::ZERO);
+        let reserved = target.price;
         let cost = match (fate, override_cost) {
             (Fate::NotSent, _) => Money::ZERO,
             (Fate::Sent | Fate::SentUnknown, None) => reserved,
@@ -1445,7 +1455,7 @@ where
             }
             None => {
                 self.settle(ticket, Vec::new()).await;
-                self.emit_unpriced(p, target, req, fate, &usage, meta).await;
+                self.emit_free(p, target, req, fate, &usage, meta).await;
             }
         }
         usage
@@ -1510,7 +1520,9 @@ where
         }
     }
 
-    async fn emit_unpriced(
+    /// The zero-cost usage event of a free call (its price an explicit 0.0) that has no billing
+    /// operation (§8.10.16): written through the outbox, outside the admission transaction.
+    async fn emit_free(
         &self,
         p: &McpPrincipal,
         target: &Target,

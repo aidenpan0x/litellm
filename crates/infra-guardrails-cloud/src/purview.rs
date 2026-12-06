@@ -32,10 +32,12 @@ use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::{Direction, TextRef};
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_infra_cloud_auth::CloudIdentities;
+use litellm_infra_cloud_auth::azure::AzureCloud;
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_infra_guardrails_core::vendor_http::endpoint;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Unmetered,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_util::secret::SecretValue;
@@ -262,7 +264,7 @@ impl MicrosoftPurviewDriver {
         };
         let token: SecretValue = self
             .identities
-            .azure_client_secret(tenant, &s.client_id, client_secret)
+            .azure_client_secret(tenant, &s.client_id, client_secret, AzureCloud::Public)
             .map_err(|_| DriverFailure::Error)?
             .token(GRAPH_SCOPE)
             .await
@@ -361,6 +363,11 @@ impl GuardrailDriver for MicrosoftPurviewDriver {
             flag: true,
             ..Capabilities::default()
         }
+    }
+
+    /// The vendor's charge is the operator's, under its own Microsoft licence (ruling 120).
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> DriverMetering {
+        DriverMetering::Unmetered(Unmetered::OperatorBorne)
     }
 
     fn check<'a>(

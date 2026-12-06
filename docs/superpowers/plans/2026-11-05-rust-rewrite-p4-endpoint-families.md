@@ -500,6 +500,7 @@ P3 已有的只是 `litellm-protocol::responses` 类型、`ports::provider::Resp
 - [x] **Step 3: 实现 `DeploymentParams` 字段、两个 `JobEndpoint` 与路由。**
 - [x] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite jobs::fine_tuning jobs::video failed_job_billing`，期望 PASS。
 - [x] **Step 5: 提交** `feat(jobs): fine-tuning and video jobs with configurable failed-job billing`。
+- [x] **回写 2026-12-06（[用户裁定 2026-12-06：ruling 76]，车道 config-deps）**：`failed_job_billing` 没有默认值；上文"默认 `Charged`"与"`VideoEndpoint` 派发前报配置错误"作废。视频类 deployment（精确组：模型在目录或覆盖价里有视频秒数价格；通配组：适配器提供视频端口）未声明时在写入处拒绝：管理 API 422 `validation_failed`（`params.failed_job_billing`），seed 由 `check-config --seed` 与启动以退出码 2 拒绝（seed 新增 `failed_job_billing` 键）；请求时的 500 路径删除。测试 `domain::router::p4_params::video_deployment_without_failed_job_billing_is_refused_and_any_other_passes`、`app::admin::models_admin::video_deployment_without_failed_job_billing_is_validation_error`、`http_identity::admin_models::video_deployment_without_failed_job_billing_is_refused_on_create_and_patch`、`app::seed::seed_video_deployment_without_failed_job_billing_is_refused`、`server::seed::{check_config_refuses_seed_video_deployment_without_failed_job_billing, seed_video_deployment_without_failed_job_billing_refuses_to_start}`。
 
 ### Task 20: eval runs、assistants runs 与 interactions（§8.18.3 D 表末四行、A.2-g04 的 interactions）
 
@@ -692,7 +693,7 @@ OD-1 已裁定 P4 在 OpenAI 线格式上实现全部新端口。核对代码：
 - Consumes: Task 27；P3 Task 29 的 `sdk.rs`（`npm ci --ignore-scripts`、锁定的 `openai` 与 `@anthropic-ai/sdk`，不新增 SDK 依赖）。
 - Produces：SDK 用例（依赖真实上游或录制的用例按 E-LIVE-1 skip）：Responses create、retrieve、delete、流式、续接、`background` 轮询与 `starting_after` 续传、错误形态被官方 SDK 正确解析，files 与 batches 创建与轮询，realtime 的 SDK 连接与错误。§11 P4 行的端到端用例，各自在 `p4_exit.rs` 命名：`responses_cache_returns_distinct_ids`、`responses_incomplete_and_failed_are_stored_and_readable`、`legacy_response_id_is_404`、`service_account_continues_after_rotation`、`non_creator_reads_same_team_response_404_team_admin_200`、`realtime_turn_billing_matrix`、`background_responses_poll_resume_cancel_and_kill_9`、`async_jobs_create_poll_cancel_deadline_and_stale_poller`、`managed_files_three_deployments_partial_failure_and_delete`、`embeddings_2048_parts_use_two_plus_one_pg_transactions`（以 `pg_stat_database.xact_commit` 差值断言，P3 Task 23 已有 fan-out 行为用例，本用例补事务次数，已存在同名断言则只引用）。G3 完整混合负载：`g3_hot_account.js` 增加 Background Responses、Resource、AsyncJob 与并行 realtime 会话场景（占 adr_007 G3 规定的 16.5% 份额），并保留 E-T31-2 ② 的背景负载与 outbox 注入器，本机冒烟标 `non_conforming`，正式运行由用户在 adr_007 §2 环境执行，结论取代 P3 的临时结论。
 
-- [ ] **Step 1: 写失败测试**：`p4_exit.rs` 的 10 个用例名（见上）加 SDK 用例 `sdk_p4::{responses_sdk_contract, files_batches_sdk_contract, realtime_sdk_contract}` 与 `bench::g3_mix_scenarios_are_declared`（断言 k6 脚本含四个新场景并占 16.5% 份额）。
+- [ ] **Step 1: 写失败测试**：`p4_exit.rs` 的 10 个用例名（见上）加 SDK 用例 `sdk_p4::{responses_sdk_contract, files_batches_sdk_contract, realtime_sdk_contract}` 与 `bench::g3_mix_scenarios_are_declared`（该用例在 `bench_g3` 模块：`bench_g3::g3_mix_scenarios_are_declared`）[closure-docs 2026-12-06，复审 2026-12-06c T15]（断言 k6 脚本含四个新场景并占 16.5% 份额）。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 编写 Node 用例与端到端用例，更新 k6 脚本**，不新增 npm 依赖。
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p4_exit sdk_p4 bench::g3`，期望本机可运行部分 PASS，需上游的用例 skipped，列出被跳过用例名。
@@ -714,6 +715,63 @@ OD-1 已裁定 P4 在 OpenAI 线格式上实现全部新端口。核对代码：
 - [ ] **Step 3: 列出全部 skipped 的 live 用例名与对应欠账行**，写入收尾报告与路线图欠账表。
 - [ ] **Step 3b: 台账回填与 parity 退出项**：回填 `docs/parity/ledger.toml` 本阶段对应的附录 A 行（状态与 test id，凡仍依赖 live 的行保持"实现中"并登记欠账），运行 `xtask parity --profile rc`，退出码 0。本步依赖 P12 Task 5 的工具层（`xtask parity`）已落地，工具层未就绪时本步写作"工具层落地后补做"，不阻塞阶段代码退出。阶段退出条件含本步（或其顺延记录）。
 - [ ] **Step 4: 提交** `docs(p4): adr, design and roadmap write-back, appendix status`。
+
+### Task 30: 组织私有凭证的延迟 crypto-shred（§6.1 删除 Organization 行、§8.16 `dek_crypto_shred` 行；审计 G4，2026-12-06 补排）
+
+**Files:**
+- Modify: `scripts/schema.sql`（`credentials.shredded_at` 与约束；`deferred_effects` 增加 `org_credential_shred` 与 `org_id`）、`crates/ports/src/secrets.rs`（`DekShredRepo::{pending_orgs, shred_org_credentials}`、`ShredBlock::{OrgLive, TeamShredsPending}`）、`crates/infra-postgres/src/team_deks.rs`、`crates/infra-postgres/src/tenancy.rs`（`retire_org_resources` 登记效果）、`crates/infra-postgres/src/kek.rs`（shred 后的行不进 rewrap 与在用 KEK 统计）、`crates/app/src/secrets/shred.rs`
+- Test: `tests/test_suite/suite/app/dek_shred.rs`
+
+**Interfaces:**
+- Consumes: Task 27 后续的 `deferred_effects` 与 `dek_crypto_shred`（E-T27-8 的后续实现）。
+- Produces: 组织删除在同一事务登记 `org_credential_shred`；任务在 team 一轮之后处理组织效果，前置条件是该组织每个 team 的 DEK shred 已完成；单事务清空凭证密文与包裹密钥、置 `shredded_at`、完成效果、写审计 `organization.credential_shred`、bump 组织 revision。
+
+- [x] **Step 1: 写测试**：`organization_deletion_shreds_its_private_credentials_and_leaves_other_orgs_readable`、`org_credentials_outlive_a_team_whose_shred_is_blocked_and_go_with_it`、`repeated_runs_shred_org_credentials_once`、`a_failed_org_completion_rolls_the_credential_shred_back`、`a_locked_or_live_org_keeps_its_credentials`、`a_deposed_leader_shreds_no_org_credential`、`a_shredded_credential_is_left_out_of_the_kek_rewrap`。
+- [x] **Step 2: DDL、端口、仓储、任务实现**（写入未编译，待 slot）。
+- [ ] **Step 3: slot 内** `xtask sqlx-prepare`、过滤测试 `app::dek_shred`、`app::kek_rotation`、`app::cascade` 与变异。
+
+### Task 31: 异步作业轮询归属提交请求（§8.12 `[http.record]` 打标、§8.18.6.3；审计 G15，2026-12-06 补排）
+
+**Files:**
+- Modify: `crates/ports/src/async_jobs.rs`（`ClaimedJob.request`）、`crates/infra-postgres/src/async_jobs.rs`（领取时读 operation 的 `request_id`）、`crates/app/src/jobs/poll.rs`（`poll_one` 以 `within_request` 包住一次轮询）
+- Test: `tests/test_suite/suite/app/async_jobs/poller.rs`、`tests/test_suite/suite/app/async_jobs/mod.rs`（stub 记录每次调用的请求域）
+
+**Interfaces:**
+- Consumes: Task 16 的 poller 与领取；P5 的 `within_request` 与录制钩子。
+- Produces: 一次轮询中的 poll、cancel、finalize 都在提交请求的 `request_id` 任务域内，录制文件与提交同名、按 `sequence` 排序。request id 只取 operation 行，不加 DDL。
+
+- [x] **Step 1: 写测试** `every_provider_call_of_a_poll_runs_within_the_request_that_submitted_the_job`。
+- [x] **Step 2: 实现**（写入未编译，待 slot）。
+- [ ] **Step 3: slot 内** `xtask sqlx-prepare`、过滤测试 `app::async_jobs` 与变异。
+
+### Task 32: 删除组织在其私有 deployment 仍有绑定时拒绝（§8.18.6.7；用户裁定 79，审计 G25(b)，2026-12-06）
+
+**Files:**
+- Modify: `crates/infra-postgres/src/tenancy.rs`（`refuse_bound_deployments`，由 `retire_org_resources` 在锁 model group 之后调用）、`crates/ports/src/tenancy.rs`（`TenancyError::ResourceBindings { count, kinds }`）、`crates/ports/src/keys.rs`（映射）、`crates/app/src/admin/failure.rs` 与 `scope.rs`（`AdminFailure::ResourceBindings`）、`crates/api-http/src/admin/error.rs`（409 `cascade_conflict`，`details.kind = "ResourceBindings"`、`count`、`resource_kinds`）
+- Test: `tests/test_suite/suite/app/dek_shred.rs`
+
+**Interfaces:**
+- Consumes: Task 12 的绑定状态机，P2 的组织删除级联。
+- Produces: 将被软删除的 deployment 上有 `creating`、`active`、`deleting` 且资源未 `deleted` 的绑定时，组织删除 409 并给出数量与资源种类，什么都不写。
+
+- [x] **Step 1: 写测试** `org_deletion_is_refused_while_a_private_deployment_holds_a_live_binding`、`bindings_that_ended_or_belong_to_other_orgs_do_not_block_an_org_deletion`。
+- [x] **Step 2: 实现**（写入未编译，待 slot）。
+- [ ] **Step 3: slot 内** `xtask sqlx-prepare`、过滤测试 `app::dek_shred`、`app::cascade`、`api_http::admin` 与变异。
+
+### Task 33: 丢失的 provider 副本墓碑与补偿重试（§8.18.10 FileCopier；用户裁定 80，审计 G25(a)，2026-12-06）
+
+**Files:**
+- Modify: `scripts/schema.sql`（`lost_provider_copies`）、`crates/ports/src/resources.rs`（`NewLostCopy`、`LostCopyRow`、`LostCopyEnd`，`ResourceRepo::{put_lost_copy, due_lost_copies, claim_lost_copy, finish_lost_copy}`）、`crates/infra-postgres/src/resources.rs`、`crates/app/src/resources/{vector_stores,files,service,reconcile,mod}.rs`（`CopyFailed`、`discard_copy` 写墓碑、`record_lost_copy`、`reconcile_pass` 重试）、`crates/ports/src/secrets.rs` 与 `crates/infra-postgres/src/team_deks.rs`（`ShredBlock::LostCopiesPending`）、`crates/infra-postgres/src/tenancy.rs`（`pending` 墓碑计入 ruling 79 的 409）
+- Test: `tests/test_suite/suite/app/resources/reconcile.rs`、`tests/test_suite/suite/app/resources/vector_stores.rs`（复制器桩改签名）、`tests/test_suite/suite/app/dek_shred.rs`
+
+**Interfaces:**
+- Consumes: Task 12 的补偿循环与绑定退避，E-FU-4 的 `FileCopier`，Task 30 的 shred 前置条件。
+- Produces: 副本删除失败即写墓碑；补偿按退避重试，成功写审计，用尽预算告警；`pending` 墓碑阻止 team DEK shred 与组织凭证 shred。
+
+- [x] **Step 1: 写测试** `a_lost_copy_is_deleted_on_retry_once_with_one_audit_row`、`a_lost_copy_that_keeps_failing_backs_off_then_is_exhausted_with_an_alert`、`a_lost_copy_attempt_is_claimed_once_and_a_superseded_attempt_cannot_end_it`、`a_pending_lost_copy_holds_the_team_key_shred_until_it_ends`、`a_pending_lost_copy_on_the_org_credentials_holds_the_org_credential_shred`、`a_pending_lost_copy_on_a_private_deployment_refuses_the_org_deletion`、`a_failed_discard_of_a_copy_that_lost_the_race_records_one_sealed_tombstone`、`a_copy_that_failed_its_byte_check_and_could_not_be_deleted_records_one_tombstone`、`a_tombstone_that_cannot_be_written_logs_the_orphaned_copy`（`tests/test_suite/suite/app/resources/vector_stores.rs`，files 桩加 `refuse_delete`）。两项扩展（`pending` 墓碑计入删除组织 409、`exhausted` 不阻止 shred）为协调方决定 2026-12-06。
+- [x] **Step 2: 实现**（写入未编译，待 slot）。
+- [ ] **Step 3: slot 内** `xtask sqlx-prepare`、过滤测试 `app::resources`、`app::dek_shred` 与变异。
+
 
 ---
 
@@ -810,6 +868,9 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 - **E-FU-4（用户已裁定，现在建）**：`FileCopier` 由 `FilesEndpoint` 实现，`resources::attach_file_copier` 注入，`VectorStoreResources::over(svc, copier)` 接收，`ResourceRepo::adopt_binding` 绑定副本，所有失败路径删除副本。设计 §8.18.10 后续回写、ADR-037 决定 12，报告 `.superpowers/sdd/p4-followup-filecopier-report.md`。
 - **E-FU-5（用户已裁定）**：删除 team 的级联把该 team 的 active 托管资源转 `deleting`：`retire_team`（`delete_team` 与 `delete_org` 的 system team 共用）在同一事务内调用 `retire_team_resources`，补偿任务异步删除 provider 副本，到 `deleted` 或 `orphaned` 后 DEK shred 放行。只动该 team 的 active 行，重复执行空操作，有未决 operation 的 team 在级联前已 409。设计 §8.18.6.7 与 §6.1 回写、ADR-037 决定 13，报告 `.superpowers/sdd/p4-followup-filecopier-report.md`。
 - **E-FU-6（用户裁定 45，2026-12-05）**：azure、azure_ai、bedrock、mistral、openrouter、vllm、watsonx、nvidia_nim 加入 UD-28 封闭表，codex×2、gigachat、langfuse、milvus、openai_passthrough（HTTP）、typesafe 不适用。实现与裁定见设计 §8.18.9 UD-28 第 8 步（上游模型替换、`resolve_deployment`、bedrock 官方主机与区域、api-version 白名单、watsonx 作用域、无价与不计量路由准入前拒绝、`Rater` 回退模型），lane `passthrough-cloud`（分支 `feature/passthrough-cloud`），写入未编译，待 slot 编译与 `xtask openapi` 重新生成 `console/openapi/data_plane.json`。
+- **E-FU-7（实现期回写 2026-12-06，审计 G4，Task 30）**：组织私有凭证的延迟 crypto-shred 复用 `deferred_effects` 与 `dek_crypto_shred`（新 kind `org_credential_shred`），前置条件取"该组织每个 team 的 DEK shred 已完成"，凭证行清空密文与包裹密钥后保留并标 `shredded_at`，KEK rewrap 跳过这些行。设计 §6.1 与 §8.16 回写、ADR-037 未决项更新。lane `shred-job-replay`（分支 `feature/shred-job-replay`），写入未编译。
+- **E-FU-8（实现期回写 2026-12-06，审计 G15，Task 31）**：作业轮询在提交请求的 `within_request` 任务域内执行。审计建议在 `async_jobs` 上存 request id（DDL），本 lane 改为领取时读 operation 行的 `request_id`：领取本就要求 operation 行存在，多存一列会破坏单一来源。设计 §8.12 `[http.record]` 回写。
+- **E-FU-9（2026-12-06 复核，审计 G25，未实现，待用户裁定）**：E-FU-4 报告留下的两项仍在：① `FileCopier::discard` 自身失败时 provider 上的副本无人接管（只记 ERROR）；② 删除组织在同一事务软删除其私有 deployment，这些 deployment 上的绑定之后在补偿里因"deployment 不在配置"失败，超预算 `orphaned`，provider 副本留在上游。两项在设计 §8.18.10 与 §8.18.6.7 记为"已知边界"，现有契约没有给出补偿形态，选项见 lane 报告，不自行发明。 **[用户裁定 2026-12-06：ruling 79]** ② 按选项 A：删除组织在其将软删除的私有 deployment 上仍有存活绑定时 409，见 Task 32。 **[用户裁定 2026-12-06：ruling 80]** ① 按选项 A：副本删除失败写墓碑由补偿重试，见 Task 33。
 
 ## 设计 ↔ 计划对照表
 
@@ -897,6 +958,16 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | §8.18.9 UD-28 第 8 步 计费 | 无价与不计量路由在准入前以 `price_required` 拒绝，`Rater` 回退模型，bedrock 与 watsonx 解析器 | 后续 E-FU-6 |
 | §8.18.9 UD-28 第 8 步 不适用 | codex×2、gigachat、langfuse、milvus、openai_passthrough、typesafe 逐行理由，parity 夹具 `g11-provider-passthrough` | 后续 E-FU-6 |
 | §8.18.9 UD-28 第 8 步 文档 | data-plane OpenAPI `provider-passthrough` 族 | 后续 E-FU-6 |
+| §6.1 删除 Organization 行 组织私有凭证 crypto-shred | 同事务登记 `org_credential_shred`，team shred 全部完成后清空凭证密文与包裹密钥，审计与 revision | 30（E-FU-7） |
+| §6.1 删除 Organization 行 错误路径 | 组织被占用 `Busy`、组织未删除 `OrgLive`、team shred 未完成 `TeamShredsPending`、完成写失败整体回滚、旧 leader 被围栏 | 30 |
+| §8.16 `dek_crypto_shred` 行 | 同一任务先 team 后组织，幂等，崩溃安全，shred 后的行不进 KEK rewrap | 30 |
+| §8.12 `[http.record]` 打标 | 作业轮询的 provider 调用在提交请求的 `request_id` 任务域内 | 31（E-FU-8） |
+| §8.18.6.3 轮询归属 | 领取读 operation 的 `request_id`，`poll_one` 包住整次轮询 | 31 |
+| §8.18.10 FileCopier 副本删除失败 | 同处写墓碑 `lost_provider_copies`，字节核对失败的副本经 `CopyFailed.left` 同路删除 | 33（用户裁定 80） |
+| §8.18.10 墓碑重试 | 补偿循环以 attempts CAS 领取，绑定退避，成功写审计，用尽预算 `exhausted` 并告警 | 33 |
+| §8.18.10 墓碑与 shred | `pending` 墓碑阻止 team DEK shred 与组织凭证 shred，计入删除组织的 409 | 33 |
+| §8.18.6.7 删除组织的私有 deployment 绑定 | 有存活绑定时 409（数量与资源种类），不写任何行 | 32（用户裁定 79） |
+| §8.18.6.7 删除组织 错误路径与并发 | deployment `FOR UPDATE` 后计数，资源 `deleted` 后放行，其他组织不受影响 | 32 |
 
 ### 反向（任务 → 设计条目）
 
@@ -933,6 +1004,10 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | 27 | §4.1 SIGTERM，§8.12，§8.16 P4 行，§8.9 基数约束，OD-6、OD-9（只装配，不新增字段与恢复逻辑） |
 | 28 | §11 P4 行与协议一致性，§10 embeddings 事务行，路线图 E-T31-2 ③ |
 | 29 | §14 ADR，路线图退出条件与 live 欠账，附录 A.2/A.3 状态，OD-4/5/6/9/10/13 回写，路线图与设计 A.3.3.1 对 P2 `enqueued_tokens` 的更正 |
+| 30 | §6.1 删除 Organization 行（组织私有凭证延迟 crypto-shred），§8.16 `dek_crypto_shred` 行，§8.13 KEK rewrap |
+| 31 | §8.12 `[http.record]` 打标，§8.18.6.3 轮询归属 |
+| 32 | §8.18.6.7 删除组织的私有 deployment 绑定（用户裁定 79） |
+| 33 | §8.18.10 丢失副本墓碑与重试（用户裁定 80），§6.1 与 §8.16 shred 前置条件 |
 
 ### 核对范围与结论
 
@@ -1029,3 +1104,178 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 追加任务：responses_api_deployment（2026-12-06，用户裁定 ruling 69）
+
+### Task 34: 续接请求先路由到父 Response 的 deployment（附录 A.3.6 `responses_api_deployment`，§8.3、§8.15）
+
+**Files:**
+- Modify: `crates/domain/src/router/select.rs`（`SelectionInput::origin_target`，在亲和之前、只在通过 ①–④ 的候选中生效）
+- Modify: `crates/app/src/router/mod.rs`（`RouteRequest::origin`，填入 `SelectionInput`，命中时记 debug 事件）
+- Modify: `crates/app/src/inference/responses.rs`（`ParentLink::origin` 取自通过可见性检查的父行 `origin_deployment`）
+- Modify: `crates/app/src/inference/attempt.rs`（每次 attempt 从 `PreparedMeta.parent` 填 `RouteRequest::origin`）
+- Modify: `crates/app/src/session/engine.rs`、`crates/app/src/session/helpers.rs`、`crates/app/src/subcall/runner.rs`（无父 Response 的路由请求：`origin: None`）
+- Test: `tests/test_suite/suite/domain/router/select.rs`、`tests/test_suite/suite/app/router/affinity.rs`、`tests/test_suite/suite/app/router/fixture.rs`、`tests/test_suite/suite/app/router/priority_queue.rs`、`tests/test_suite/suite/app/responses/continuation.rs`、`tests/test_suite/suite/app/responses/mod.rs`
+
+- [x] **Step 1: 测试**：`domain::router::select::origin_target_comes_before_affinity_only_when_it_passes_every_filter`；`app::router::affinity::a_continuation_returns_to_the_parents_deployment_while_it_is_healthy`、`a_continuation_routes_normally_when_the_parents_deployment_is_cooling`、`a_continuation_ignores_a_parent_deployment_outside_the_group_or_gone`、`a_continuation_never_leaves_the_continuity_domain_for_the_parents_deployment`、`a_parent_deployment_the_caller_may_not_use_is_never_chosen`；`app::responses::continuation::a_continuation_chain_stays_on_the_deployment_that_served_its_parent`（父资源可见性先于路由由既有 `continuation_requires_same_team_and_owner` 覆盖）。
+- [x] **Step 2: 实现**（见 Files）。
+- [ ] **Step 3: 编译与运行**：由协调者在编译槽内执行 `cargo test --release --test test_suite -- origin_target_comes_before_affinity a_continuation_ a_parent_deployment_the_caller_may_not_use`。
+- [x] **Step 4: 回写**：设计附录 A.3.6 行改为"实现中"并列用例，阶段归属段后追加 [用户裁定 2026-12-06：ruling 69]，§8.3 亲和条目后追加一条。
+
+### 设计 ↔ 计划对照表（ruling 69 补行）
+
+| 设计条目 | 本计划中的对应 | 归属与说明 |
+|---|---|---|
+| §8.3 候选选择流程：父 Response 的 deployment 在 ⑤ 亲和之前、只在通过 ①–④ 时生效 | Task 34 | P4，ruling 69 |
+| §8.3 连续性域：父 deployment 不越过连续性域 | Task 34 | P4，ruling 69 |
+| §8.15 续接：父行先通过可见性检查，再读出 `origin_deployment_id` | Task 34 | P4，ruling 69 |
+| 附录 A.3.6 `responses_api_deployment` 行 | Task 34 | P4，ruling 69 |
+
+### 双向审查结论（ruling 69）
+
+**核对范围**：设计 §8.3 候选选择与连续性域条目、§8.15 续接、附录 A.3.6 `responses_api_deployment` 行与 ruling 69 段；本节 Task 34。
+
+**正向**：ruling 69 的每条要求（健康时钉选、不健康/不在组内/已移除时回到正常路由、不扩大 group、不越过连续性域、不绕过父资源可见性）在 Task 34 Step 1 都有用例。**反向**：Task 34 的每个改动文件都追溯到上表四行，无超范围项。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 97，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 E-T21-5 回写 ruling 97 ③：realtime client secret 的输出上限超过模型上限 400，不收紧 | `session::helpers::check_session_caps`（准入前）、`constrain` 只填缺省或 null；测试 `api_http::realtime_routes::short_lived_key_requests_are_refused_unless_unambiguous_and_bounded` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 97 补行）
+
+**核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ③。**正向**：有一行。**反向**：只追加该实现，可追溯。**不匹配清单**：WebSocket `session.update` 帧中 `max_response_output_tokens` 的收紧（`session::realtime::rewrite_client`）不在 ruling 97 列出的三项内，未改，见 lane 报告。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 100，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 E-T21-5 回写 ruling 100 ①：realtime `session.update` 输出上限超过 deployment 上限时拒帧、发 error 事件、会话保持、不计费 | `session::SessionEndpoint::refuse_client`、`session::realtime::RealtimeEndpoint::{refuse_client, rewrite_client}`、`session::engine` 客户端帧处理；测试 `app::session::realtime::a_session_update_above_the_output_cap_is_refused_and_the_session_stays_open`、`app::session::realtime::every_entry_point_arms_before_connect_and_keeps_the_cap` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 100 补行）
+
+**核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 100 回写的 ①。**正向**：有一行；上节 ruling 97 补行中"`session.update` 收紧未改"的不匹配项由本行关闭。**反向**：只追加该实现，可追溯。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（ruling 78 与 ruling 101，docs-writeback lane，2026-12-06）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §6.4 OD-15 条（ruling 23）：passthrough JSONPath `cost` 字段结算是管理员配置的唯一例外，必须受 `max_cost_per_request` 封顶（[用户裁定 2026-12-06：ruling 78]） | Task 25（用量解析器）；`passthrough::config::validate` 的 `ConfigError::ReportedCostUncapped`（已由 ruling 106 改名为 `UsageParserUncapped`），`metered` 按 `max_cost_per_request` 封顶 | 已实现（lane config-deps），待编译验证 |
+| §8.18.9 配置定义的 passthrough：解析器读 `cost` 字段而未声明 `max_cost_per_request` 时写入 422（字段 `max_cost_per_request`），存量行在路由表重载时丢弃（失败关闭）（ruling 78） | Task 24（配置端点、create/patch/reload 同一校验）；测试 `http_identity::admin_passthrough::usage_parser_without_positive_max_cost_is_refused_on_create_and_patch`（ruling 106 改名并扩展；`jsonpath_reads_cost_only_when_the_cost_field_is_configured` 随 `reads_cost` 删除） | 已实现（lane config-deps），待编译验证 |
+| §8.18.3 D 表 video 行：ruling 76 的管理 API 拒绝保持 422 `validation_failed`（字段 `params.failed_job_billing`）（[协调方按推荐裁定 2026-12-06：ruling 101] ①） | Task 19（`failed_job_billing`）；测试 `app::admin::models_admin::video_deployment_without_failed_job_billing_is_validation_error`、`http_identity::admin_models::video_deployment_without_failed_job_billing_is_refused_on_create_and_patch` | 已实现（lane config-deps），待编译验证 |
+| §8.18.3 D 表 video 行：通配组 deployment 的适配器提供视频作业端口即视为视频类，必须声明 `failed_job_billing`（失败关闭）（ruling 101 ②） | Task 19；`ProviderDirectory::serves_video`、`litellm_domain::router::policy::check_failed_job_billing`；测试 `domain::router::p4_params::video_deployment_without_failed_job_billing_is_refused_and_any_other_passes` | 已实现（lane config-deps），待编译验证 |
+| ruling 101 末句：kryptering 0.7.0 钉住预发布 `rsa 0.10.0-rc.19` 的未结欠账 | 不在本计划内：属 P6（SAML 引擎，adr_034），由 ruling 109 在 P6 计划立任务 | 不在计划内 |
+
+### 双向审查结论（ruling 78 与 ruling 101 补行）
+
+**核对范围**：设计 §6.4 OD-15 条中 ruling 78 段、§8.18.9 配置定义的 passthrough 条中 ruling 78 段、§8.18.3 D 表 video 行中 ruling 101 段；本计划 Task 19、24、25 与 progress.md 的 config-deps 两节。
+
+**正向**：ruling 78 的两条要求（封顶例外、写入拒绝与重载丢弃）与 ruling 101 的两条要求（422 契约、通配组失败关闭）各有一行并指向实现与测试；ruling 101 的预发布依赖欠账写明归属 P6。**反向**：本节只登记 config-deps lane 已写入的实现，无新增任务，无超范围项。**不匹配清单**：ruling 106（passthrough 任一用量解析器都须声明 `max_cost_per_request > 0`）扩展了 ruling 78，其设计回写与本表补行由负责 §8.18.9 的 lane 完成，本 lane 不改 §8.18.9。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 106，passthrough-pricing lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.9 配置定义的 passthrough ruling 106 写入校验：任一用量解析器要求 `max_cost_per_request > 0`，缺失或为 0 时 422（字段 `max_cost_per_request`） | `passthrough::config::validate` 的 `ConfigError::UsageParserUncapped`（取代 ruling 78 的 `ReportedCostUncapped`，删除 `JsonUsageSpec::reads_cost`），`admin::passthrough::config_failure` 映射；测试 `http_identity::admin_passthrough::usage_parser_without_positive_max_cost_is_refused_on_create_and_patch` | 已实现，待编译验证 |
+| §8.18.9 ruling 106 存量行：路由表重载时丢弃并记 WARN `passthrough_endpoint_uncapped` | `PassthroughConfigService::reload`；测试 `app::passthrough::config::usage_parser_without_positive_max_cost_is_refused_at_write_and_dropped_at_reload` | 已实现，待编译验证 |
+| §8.18.9 ruling 106 结算：无价或未知模型按上限 `declared`，从不为 0；有价解析不超过上限 | 无代码改动（上限 > 0 后 `Rater` 的 `bound` 与 `max` 即该上限）；测试 `app::passthrough::usage::unpriced_or_unknown_model_parse_settles_declared_at_the_max_cost_never_zero`，既有 `parser_mismatch_does_not_charge_more_than_declared_max_cost` | 已实现，待编译验证 |
+| §6.4 OD-15 ruling 78 段"只读 token 计数的解析器不受此限" | 回写为 ruling 106 作废该句；`app::passthrough::core::unresolvable_cost_under_hard_budget_is_unboundable_402` 改为内置 provider 形态的 Unboundable | 已回写 |
+
+### 双向审查结论（ruling 106 补行）
+
+**核对范围**：本节四行与设计 §8.18.9 ruling 106 条、§6.4 OD-15 条 ruling 106 注。**正向**：写入校验、重载丢弃、结算三项各有一行与用例。**反向**：改动文件（`app/passthrough/config.rs`、`app/admin/passthrough.rs`、`domain/passthrough/usage/jsonpath.rs` 删除 `reads_cost`）都追溯到上表。**不匹配清单**：内置 provider 路由不在 ruling 106 范围内，由 ruling 114 补行关闭。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 107 与 ruling 113，passthrough-pricing lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.9 配置定义的 passthrough ruling 107 创建必填：缺失或 null 时 422（字段 `cost_per_request`），不写行，显式 0 免费，`auth = none` 仍须写 0 | `api-http::admin::passthrough::PassthroughCreateBody::draft`（utoipa `required`）、`app::admin::passthrough::cost_unstated`；控制台创建表单 `cost_per_request` 必填；测试 `http_identity::admin_passthrough::endpoint_without_cost_per_request_is_refused_and_an_explicit_zero_is_free` | 已实现，待编译验证 |
+| §9 `passthrough_endpoints` 行 ruling 107/113 DDL：`cost_per_request` `NOT NULL` 且去掉 `DEFAULT 0` | `scripts/schema.sql`（DDL 先行）；测试 `infra_postgres::p4_schema::passthrough_auth_none_is_global_and_credentialless`（未写价格的插入 NOT NULL 违例）；直接写表的测试插入（`server::p4_wiring`、`e2e::drills::rolling`、`infra_postgres::p4_schema`）写明 `cost_per_request`；`.sqlx` 由 slot 重新生成 | 已实现，待编译验证 |
+| §8.18.9 ruling 113 存量：不设 `price_unstated`、读取 WARN、视图字段与 PATCH 守卫（ruling 107 存量条作废） | 无对应代码（有意不实现） | 已回写 |
+
+### 双向审查结论（ruling 107、113 补行）
+
+**核对范围**：本节三行与设计 §8.18.9 ruling 107 条（含 ruling 113 修订）、§9 表 `passthrough_endpoints` 行。**正向**：创建必填、DDL 与"不实现存量标记"各一行。**反向**：改动文件（`scripts/schema.sql`、`app/admin/passthrough.rs`、`api-http/admin/passthrough.rs`、控制台 `models.ts`、上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 114，passthrough-pricing lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.9 费用上界 ruling 114 拒绝：每条内置 provider 路由在 deployment 上游模型无价或非 GET 路径不计量时准入前 `PRICE_REQUIRED` 拒绝，不发上游、不取凭证 | `passthrough::provider::priced_model`（从 `cloud_route` 抽出，云路由与其余路由共用）；测试 `app::passthrough::provider::a_builtin_route_with_an_unpriced_deployment_or_an_unmetered_path_is_refused_before_anything_is_sent`，既有 `a_cloud_route_the_gateway_cannot_price_or_meter_is_refused_before_anything_is_sent` | 已实现，待编译验证 |
+| §8.18.9 费用上界 ruling 114 回退定价：响应模型缺失或无价时按 deployment 上游模型定价，从不为 0 | `PassthroughTarget.priced_model`（取代 `CloudRoute.model`），`Rater::new` 回退取它（`mod.rs`、`ws.rs`）；测试 `app::passthrough::provider::a_builtin_route_response_naming_an_unknown_model_settles_at_the_deployment_models_price` | 已实现，待编译验证 |
+| §8.18.9 费用上界 ruling 114 不变项：有价但推导不出上界时按推理规则（软/无预算 0 预留，硬预算 Unboundable） | 无改动；既有 `app::passthrough::core::unresolvable_cost_under_hard_budget_is_unboundable_402`、`app::passthrough::usage::anthropic_request_is_bounded_by_its_own_size_and_max_tokens` | 不变 |
+| 测试夹具 | 内置路由测试的 deployment 改用目录有价模型（`gpt-4o`、`claude-haiku-4-5-20251001`）：`app::passthrough::provider`、`api_http::passthrough_routes`；断言未放宽 | 已改 |
+
+### 双向审查结论（ruling 114 补行）
+
+**核对范围**：本节四行与设计 §8.18.9"费用上界" ruling 114 条及 ruling 106 条末句。**正向**：拒绝、回退定价、不变项各一行。**反向**：改动文件（`app/passthrough/{provider,mod,ws,config}.rs`、上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 119，unpriced-families lane，re-audit I3）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.9 ruling 119 解析器：`Cursor` 只认领 `/v0/` 下的 GET（免费），写操作不认领 | `domain::passthrough::usage::unit::Cursor::applies`、`CURSOR_READS`（取代按方法匹配的 `CURSOR_OPERATIONS`）；测试 `domain::passthrough::usage::usage_parser_cursor_meters_reads_as_free_and_does_not_claim_writes` | 已实现，待编译验证 |
+| §8.18.9 ruling 119 拒绝：Cursor 写操作在读模型、取凭证、准入、上游之前以 `PRICE_REQUIRED` 拒绝；ruling 114 非计量写检查前移（ruling 118 价格存在性优先） | `app::passthrough::provider::metered_or_refused`（从 `priced_model` 拆出，`provider_target` 中先于 `request_model`）；测试 `app::passthrough::provider::a_cursor_write_is_refused_price_required_and_nothing_is_sent` | 已实现，待编译验证 |
+| §8.18.9 现状记录：Cursor GET 不点名模型，目前在 `provider_target` 以 400 拒绝 | 无改动（不在 ruling 119 内，设计已登记） | 已回写 |
+
+### 双向审查结论（ruling 119 补行）
+
+**核对范围**：本节三行与设计 §8.18.9 ruling 119 条。**正向**：解析器、拒绝、现状记录各一行。**反向**：改动文件（`domain/passthrough/usage/unit.rs`、`app/passthrough/provider.rs`、上述两个测试文件）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 123、ruling 125 与 ruling 100 的 Gemini 方言，realtime-frames lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.5.5 白名单 ruling 123 前置：引擎先拒绝后计数，被拒帧不转发、不计入窗口，会话保持 | `session::engine` 客户端帧处理（`refuse_client` 移到计数之前）、`session::SessionEndpoint::refuse_client` 文档；测试 `app::session::realtime::realtime_unknown_client_event_or_session_key_is_refused_unsent` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ①：OpenAI Realtime 事件类型闭集与逐层字段白名单（拒绝 mcp 工具与 item、`prompt`、自定义音色、URL 图片） | `session::realtime::{REALTIME_EVENTS, Shape, refused_field, realtime_refusal}`、`RealtimeEndpoint::refuse_client`；测试 `app::session::realtime::realtime_client_events_go_upstream_only_inside_the_allowlist`、`realtime_unknown_client_event_or_session_key_is_refused_unsent` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ①：`response.create` 输出上限超过 deployment 上限拒绝（ruling 100 补齐） | `session::realtime::realtime_refusal`；测试 `app::session::realtime::realtime_client_events_go_upstream_only_inside_the_allowlist` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ①：GA `audio.input.turn_detection` 也改写为 `create_response = false` | `RealtimeEndpoint::rewrite_client`（`TURN_DETECTION_PATHS`）；测试 `app::session::realtime::a_ga_turn_detection_in_a_session_update_still_leaves_responses_to_the_gateway` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ①：`session.model` 改写为 deployment 上游模型 | `infra_providers_openai::realtime::pin_session_model`；测试 `infra_providers::openai_responses_realtime::a_session_update_naming_another_model_goes_upstream_with_the_deployment_model` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ②：Gemini Live 恰好一条已知消息、逐层字段白名单、内容与工具走 generateContent 闸门 | `session::realtime::{LIVE_MESSAGES, live_refusal}`、`GeminiLiveEndpoint::refuse_client`、`inference::gemini_native::reject_live_pointers`（`inference::media_gate::is_data_url` 改为 `pub(crate)`）；测试 `app::session::realtime::gemini_live_messages_go_upstream_only_inside_the_allowlist`、`gemini_live_unknown_frame_or_setup_key_is_refused_unsent` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ②：Gemini `maxOutputTokens` 超过上限拒帧不收紧（重审 I7，ruling 100） | `GeminiLiveEndpoint::{refuse_client, rewrite_client}`（删除 `.min(cap)`）；测试 `app::session::realtime::gemini_live_setup_above_the_output_cap_is_refused_and_not_forwarded` | 已实现，待编译验证 |
+| §8.18.5.5 白名单 ruling 123 ③：`client_secrets`、`transcription_sessions` 请求体白名单，准入前 400 | `session::realtime::helper_body_refusal`、`session::helpers::RealtimeHelpers::named`；测试 `api_http::realtime_routes::realtime_client_secret_unknown_session_key_is_refused`，既有 `helper_bodies_are_judged_as_the_one_document_the_upstream_reads` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 125：短期密钥寿命超出 `10 ..= max(max_call_seconds, 10)` 准入前 400，不截断 | `session::helpers::{check_key_lifetime, key_seconds, constrain}`（删除 `clamp_number`）；测试 `api_http::realtime_routes::a_short_lived_key_outside_the_longest_call_is_refused_not_shortened`，既有 `short_lived_key_requests_are_refused_unless_unambiguous_and_bounded`（请求体寿命改为 60） | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 123、125 补行）
+
+**核对范围**：本节九行与设计 §8.18.5.5"客户端帧与 helper 请求体白名单"条（① ② ③ 与 ruling 125 句）。**正向**：前置规则、OpenAI 白名单、`response.create` 上限、GA turn detection、模型改写、Gemini 白名单、Gemini 上限、helper 白名单、密钥寿命各一行。**反向**：改动文件（`app/session/{realtime,engine,helpers,mod}.rs`、`app/inference/{gemini_native,media_gate,mod}.rs`、`infra-providers-openai/src/realtime.rs` 与上述测试）都追溯到上表。`infra-providers-google/src/live.rs` 未改：`pin_model` 已把 `setup.model` 固定为 deployment 模型，其余字段由 app 层白名单把关。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 132，realtime-frames lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.5.5 ruling 132 ①：`sessionResumption.handle` 保持拒绝 | `session::realtime::LIVE_RESUMPTION`（未改）；测试 `app::session::realtime::gemini_live_messages_go_upstream_only_inside_the_allowlist` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ②：参数 `realtime_transcription_models` 与写入校验（名称、有价） | `domain::router::policy::{DeploymentParams.realtime_transcription_models, DeploymentParams::validate, check_transcription_models, PolicyError::{TranscriptionModelName, TranscriptionModelUnpriced}}`、`app::admin::models::check_deployment`；测试 `domain::router::p4_params::realtime_transcription_models_must_be_named_and_priced`、`app::admin::models_admin::realtime_transcription_model_without_price_is_validation_error` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ②：未声明或未指名的转写模型拒帧并写明字段 | `session::realtime::{transcription_refusal, TRANSCRIPTION_MODEL_REFUSED}`、`SessionOverrides.transcription_models`；测试 `app::session::realtime::a_transcription_model_the_deployment_does_not_declare_is_refused` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ②：已声明模型缺目录条目时会话打开即拒绝 | `session::engine::{SessionPipeline::open, TRANSCRIPTION_UNPRICED}`；测试 `app::session::realtime::a_declared_transcription_model_without_a_price_refuses_the_session` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ②：窗口上界加最贵转写上界，转写 usage 按指名模型计价 | `domain::session::turn_bound::transcription_bound`、`session::engine::{dearest_transcription, bound_turn, item_on, with_transcription, window_item}`、`SessionEndpoint::transcription_model`；测试 `app::session::realtime::a_conversation_window_bills_its_transcription_under_the_declared_model` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ③：`transcription_sessions` 缺寿命填最长通话 | `session::helpers::{fill_expiry, constrain}`；测试 `api_http::realtime_routes::a_transcription_session_without_a_lifetime_lives_the_longest_call` | 已实现，待编译验证 |
+| §8.18.5.5 ruling 132 ④：Gemini `thinkingConfig` 需显式预算且与输出上限之和不超 deployment 上限 | `session::realtime::{thinking_refusal, LIVE_THINKING, THINKING_REFUSED}`；测试 `app::session::realtime::gemini_live_thinking_goes_only_within_the_output_cap` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 132 补行）
+
+**核对范围**：本节七行与设计 §8.18.5.5"转写模型、续接句柄、密钥寿命与 Gemini 思考"条的 ① 至 ④。**正向**：① 一行，② 四行（参数与校验、拒帧、打开时缺价、上界与计价），③ 一行，④ 一行。**反向**：改动文件（`domain/src/router/policy.rs`、`domain/src/session/turn_bound.rs`、`app/src/admin/models.rs`、`app/src/session/{realtime,engine,helpers,mod}.rs` 与上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 130，closure-code-gaps lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.6.8 `awaiting_input` 属"进行中"：读取回读、删除 409 `ResourceNotReady`（interactions 删除先于 provider 删除拒绝） | `domain::state::async_job::AsyncJobState::in_flight`（唯一列表），`app::jobs::async_jobs::{observe, delete}` 与 `app::jobs::runs`（删除 `running_states`）改用；测试 `domain::state_lifecycle::a_job_is_in_flight_while_running_awaiting_input_cancelling_or_finalizing_and_only_then`、`app::async_jobs::runs::deleting_an_interaction_awaiting_input_is_refused_before_the_provider_is_asked` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 130 补行）
+
+**核对范围**：本节一行与设计 §8.18.6.8 第 2 点的 ruling 130 注。**正向**：进行中列表、读取、删除与提交 tool outputs 的拒绝由一行覆盖。**反向**：改动文件（`domain/state/async_job.rs`、`app/jobs/{async_jobs,runs}.rs`、上述测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（ruling 76 seed 与 check-config 半，closure-docs lane，2026-12-06）
+
+复审 2026-12-06c M3（T11）：上文 ruling 78 与 ruling 101 补行只登记了管理 API 的 422 一半，seed 文件与启动校验一半没有行。代码与用例已在树中，本节只补行。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.18.3 D 表 video 行（[用户裁定 2026-12-06：ruling 76]）：seed 文件中未声明 `failed_job_billing` 的视频类 deployment 由 `check-config --seed` 以退出码 2 拒绝 | Task 19（`failed_job_billing`）；用例 `server::seed::check_config_refuses_seed_video_deployment_without_failed_job_billing` | 已实现，待 RC 运行 |
+| §8.18.3 D 表 video 行（ruling 76）：启动时在 `bootstrap_config` 步骤以退出码 2 拒绝同样的 seed；seed 判定用内嵌目录 | Task 19；用例 `server::seed::seed_video_deployment_without_failed_job_billing_refuses_to_start`、`app::seed::seed_video_deployment_without_failed_job_billing_is_refused` | 已实现，待 RC 运行 |
+
+### 双向审查结论（ruling 76 seed 补行）
+
+**核对范围**：设计 §8.18.3 D 表 video 行 ruling 76 段中"seed 文件由 `check-config --seed` 以退出码 2 拒绝，启动时在 `bootstrap_config` 步骤以退出码 2 拒绝"一句；本计划 Task 19。**正向**：check-config 与启动两条各有一行与用例。**反向**：两行都回指该句，无新增任务。**不匹配清单**：无。

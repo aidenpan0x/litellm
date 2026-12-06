@@ -14,7 +14,7 @@ use litellm_domain::billing::{
     CallEnd, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::PricingContext;
-use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
+use litellm_domain::cost::bound::{PRICE_MISSING, Unboundable, UpperBound, price_upper_bound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Quantity;
@@ -246,7 +246,7 @@ pub(super) fn priced(
             SEARCH_PRICE_MODEL,
             at,
         )
-        .ok_or_else(|| unpriced("price_missing"))?;
+        .ok_or_else(|| unpriced(PRICE_MISSING))?;
     let ctx = PricingContext {
         at,
         explicit_cache: false,
@@ -497,6 +497,13 @@ impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
             .get(&ProviderId(tool.provider.clone()))
             .and_then(|ports| ports.families.search.clone())
             .ok_or_else(|| unavailable("search_tool_provider_not_serving"))?;
+        // Every key the request type does not name must be one this tool's provider takes (user
+        // ruling 122); the refusal is the client's and no fallback is tried.
+        crate::inference::extra_gate::screen(
+            &crate::inference::extra_gate::top_level(&request.extra),
+            &port.accepted_search_extra(),
+            litellm_domain::router::policy::UnsupportedPolicy::Reject,
+        )?;
         let Some(base_url) = api_base(tool).or_else(|| port.default_base_url()) else {
             return Err(unavailable("search_tool_without_base_url").into());
         };

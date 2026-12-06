@@ -181,7 +181,7 @@
 | D4 | **E-FR-1 S2：`AdmissionService` 是调用路径账本编排的唯一入口**；删除 `app::billing::Billing`；其 `settle_end`/`settle_partial` 的定价逻辑改为纯函数 `billing::settle_item_for_end(op, end, detail, &Pricing) -> Result<SettleItem, BillingError>`、`billing::settle_item_partial(op, e, admitted_prompt, detail, &Pricing) -> Result<SettleItem, BillingError>`，由管道组装后交 `AdmissionService::settle`；人工结案移入 `billing::ManualResolution<R>::{resolve_as, resolve_not_executed_as}`（不是调用编排） | 两个入口会各自演化出不同的补偿/租约语义；`AdmissionService` 已承担许可、租约与补偿 | 2 |
 | D5 | **E-FR-1 N2**：infra-postgres 所有 id 生成（operation、event、reservation、outbox、catalog、end user、partition 报告）改经构造时注入的 `Arc<dyn IdGen>`；删除 infra 中全部 `Ulid::new()` | §11 只有 `Clock`/`IdGen` 可替换；回放需要确定性 id | 2 |
 | D6 | **E-T24-1：引入 `EndpointFamily::Provisioned`**（持久化名 `provisioned`），PTU 固定成本计提改用它 | PTU 不是 chat 调用，按族统计计入 chat 会虚增 chat 用量；加法变更、无存量数据（删除重建） | 2 |
-| D7 | **E-T21-5：发往上游的 `max_tokens` 一律用收紧后的输出上界**（`AdmissionService::max_output` 的结果，按 spec `output_cap_param` 改名）；客户端值被收紧时写 trace `litellm.output_cap_tightened = true`；parity 用例 `chat_max_tokens_above_capacity_is_tightened` 记录与旧系统（原值透传）的差异 | §8.2"必须将输出限制实际传给上游"——上界所用的值必须是上游执行的值；附录 A.3.3.1 增 D-T5 行 | 21、45 |
+| D7 | **[用户裁定 2026-12-06：ruling 77] 已取代：客户端输出上限超过容量时 400 拒绝并写明上限，不收紧；用例 `chat_max_tokens_above_capacity_is_refused_with_the_limit_named`。** 原文：| D7 | **E-T21-5：发往上游的 `max_tokens` 一律用收紧后的输出上界**（`AdmissionService::max_output` 的结果，按 spec `output_cap_param` 改名）；客户端值被收紧时写 trace `litellm.output_cap_tightened = true`；parity 用例 `chat_max_tokens_above_capacity_is_tightened` 记录与旧系统（原值透传）的差异 | §8.2"必须将输出限制实际传给上游"——上界所用的值必须是上游执行的值；附录 A.3.3.1 增 D-T5 行 | 21、45 |
 | D8 | **E-T21-2/E-T23-2：`[ratelimit] fail_open`（默认 false）随请求路径接线**；`LocalLimiter` 的存活实例数由 server 中一个每 15 s 的循环读 `InstanceRegistry::live_instances(ttl)` 写入 `watch::Sender<u32>`（与心跳同周期，读失败保持上次值并 WARN） | 唯一读者在 P3 才有调用方 | 26 |
 | D9 | **E-T21-4：`x-litellm-priority` 与 `litellm.priority`**（A.3.13.1，`Narrow`）解析为 class 标签填入 `CallPlan.requested_class`；只能降级由 domain `effective_class` 保证；头体冲突 400 | 单一来源 | 8、21 |
 | D10 | **AdmissionFailure / AppError → HTTP**（E-T21-1）：错误码只取 `AdmissionFailure::code()`；`unavailable()` → 503 `server_error`/`api_error`；`InvalidPlan` → 500 并记 ERROR `invalid_plan`；429 写 `Retry-After`（整数秒，向上取整）与 `retry-after-ms`，`reset_at` 写 `x-ratelimit-reset-*`，`limit_is_zero` 不写两者；限流头取最紧作用域（P2 `RateLimitHeaders`）；完整映射表见 Task 24 | §4.3、§6.5、A.3.3.1 | 24 |
@@ -582,10 +582,10 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 
 ### Task 13: 桥接器 B7–B10 请求方向（§7.5.3，D18、D19）
 
-**Files:** Create: `crates/app/src/bridge/{b7.rs, b8.rs, b9.rs, b10.rs}`；Test: `tests/test_suite/suite/app/bridge/b7_b10.rs`
+**Files:** Create: `crates/app/src/bridge/{b7.rs, b8.rs, b9.rs, b10.rs}`；Test: `tests/test_suite/suite/app/bridge/b7_b9.rs`
 **Interfaces:** 同 Task 12 的桥接器形态；`b7::fan_out(prompts: &[String]) -> Vec<FanOutPart>`（字符串数组 → 每元素一个 part，D32 同一机制）。
 - [x] **Step 1: 写失败测试**：`b7_string_array_fans_out_in_order`、`b7_token_array_unsupported`、`b7_n_gt_1_only_to_chat`；`b8_safety_settings_unsupported_never_silent`、`b8_topk_only_to_messages`、`b8_gs_uri_unsupported`；`b9_agent_unsupported`、`b9_background_unsupported`；`b10_data_part_lossy_json_text`、`b10_push_notification_unsupported`。
-- [x] **Step 2–4**：确认失败 → 实现 → CP（过滤 `app::bridge::b7_b10`）。 - [ ] **Step 5: Commit**：`feat(bridge): add bridges b7-b10 request direction`。
+- [x] **Step 2–4**：确认失败 → 实现 → CP（过滤 `app::bridge::b7_b9`）。 - [ ] **Step 5: Commit**：`feat(bridge): add bridges b7-b10 request direction`。
 
 ### Task 14: `CacheStore` 端口、L1 内存缓存与 L2 Redis 缓存（§8.5，§12 cache-memory 行，A.3.4 local/redis，D23 路线图）——轨 B
 
@@ -881,7 +881,7 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 **Files:** Create: `tests/test_suite/fixtures/replay/README.md`（批次流程：窗口、静默期、`manifest.toml` 字段、O2 导出放置、审阅签字）、`tests/test_suite/suite/e2e/record_plan.rs`（record 模式下按 adr_010 §2 的格与最少数驱动 live 用例的清单）
 - [ ] **Step 1**：`record_plan::cells_cover_minimums`（本地可测：由附录 A.1 15 行 × P3 端点 × 模式计算 `N_min` 下限并与 `record_plan` 清单比对，缺格即失败）。
 - [ ] **Step 2**：每批：`LITELLM_TEST_MODE=record cargo test … e2e::recorded::<provider>` → `xtask replay-import` → 审阅 `expect.toml` → `xtask replay-scan` → 提交 `test(fixtures): record <provider> batch <id>`。
-- [ ] **Step 3**：≥ 72 小时后用户放入 O2 导出，`manifest.toml` 补对账记录（adr_010 §5 阈值），提交。
+- [ ] **Step 3**：≥ 72 小时后用户放入 O2 导出，`manifest.toml` 补对账记录（adr_010 §5 阈值），提交。**[协调方按推荐裁定 2026-12-06：ruling 127]** live 欠账 id：`xtask::replay_gate::every_recorded_batch_is_reconciled_with_the_providers_own_export`（`docs/parity/live_debts.toml`，G17，lane closure-tests）。
 
 ### Task 34: openai 与 azure（OpenAI）适配器（§7.3.8 #1–2，`infra-providers-openai`）
 
@@ -1221,3 +1221,154 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 71，unpriced-admission lane）
+
+本计划 D 表与 Task 7、21、25 中关于 `unknown_model_policy: allow_unpriced` 与 `wildcard_unpriced_hard_budget_rejected` 的文字是历史记录，按 ruling 71 不再成立，不回改原文。
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.4.2.2 `allow_unpriced` 整体移除 | unpriced-admission lane G1：domain `UnknownModelPolicy` 删除，`WildcardPolicy` 经 `WildcardPolicyDocument` 加载，写 `allow_unpriced` 报 `WildcardPolicyError::AllowUnpricedRemoved`（指明自定义价或显式 0.0）；`inference::models::{servable, expand_wildcard}`、`inference::pipeline::check_wildcard` 删除放行分支；测试 `domain::models::a_wildcard_policy_naming_allow_unpriced_is_refused_with_the_replacement_named`、`app::models::wildcard_expansion`、`app::jobs_p3::discovery_writes_discovered_models` | 已实现，待编译验证 |
+| §8.4.2.3 目录外模型：任何作用域拒绝；组内任一 deployment 缺价整组拒绝 | unpriced-admission lane G1：`inference::pipeline::bound_over` 让"任何作用域都拒绝"的原因优先；测试 `app::inference::pipeline::an_unpriced_model_is_refused_under_no_soft_or_hard_budget`、`app::inference::pipeline::unpriced_calls_are_refused_with_or_without_a_tag_hard_budget`（取代断言零预留放行的旧用例） | 已实现，待编译验证 |
+| §11 测试表"未定价模型在三种作用域"行（原"通配 group 目录外模型 `allow_unpriced`"行） | 同上两个 pipeline 用例 | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 71 补行）
+
+**核对范围**：本节三行与设计 §8.4.2.2、§8.4.2.3、§11 测试表行的 ruling 71 回写。**正向**：三个设计条目各有一行。**反向**：本节只追加 unpriced-admission lane 的实现，均可追溯到上述条目。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 77，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 输出上界收紧（E-T21-5）回写：客户端输出上限超过容量 400 拒绝 | D7 取代：`app::inference::pipeline::check_requested_output`（`output_cap_over` 非 router 路径，准入前）；测试 `app::inference::pipeline::chat_max_tokens_above_capacity_is_refused_with_the_limit_named`、`app::inference::success::both_output_caps_above_capacity_are_refused` | 已实现，待编译验证 |
+| 附录 A.3.3.1 D-T5 行 | 同上 | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 77 补行）
+
+**核对范围**：本节两行与设计 §8.2 E-T21-5 段、A.3.3.1 D-T5 行的 ruling 77 回写。**正向**：两个设计条目各有一行。**反向**：本节只追加该拒绝的实现，可追溯。**不匹配清单**：fallback 组重新收紧与 smart router 档位上限未改（DESIGN-GAP，已在设计回写中标出）。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 97，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 E-T21-5 回写 ruling 97 ①：fallback 不降低客户端上限，容量不足者跳过，全部跳过时带头与字段 | `inference::attempt::{next_target, skipped_for_capacity, fits_requested_output, output_cap_for}`、`Frozen.requested_output`、`AppError::UpstreamFallbacksSkipped`（api-http 头 `x-litellm-fallbacks-skipped-for-capacity`、字段 `fallbacks_skipped_for_capacity`）；测试 `app::inference::pipeline::a_fallback_too_small_for_the_client_cap_is_skipped_and_the_cap_is_never_lowered`、`api_http::error::an_upstream_error_after_skipped_fallbacks_says_how_many_were_skipped` | 已实现，待编译验证 |
+| §8.2 E-T21-5 回写 ruling 97 ②：smart router 只有容量覆盖客户端上限的档位有资格，无则 400 | `inference::pipeline::{smart_state, route_smart}`；测试 `app::inference::smart_complexity::a_caller_cap_above_every_tier_capacity_is_refused_with_the_limit_named` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 97 补行）
+
+**核对范围**：本节两行与设计 §8.2 E-T21-5 段 ruling 97 回写的 ①②。**正向**：两条各有一行（③ 见 P4 计划）。**反向**：本节只追加 ruling 97 的实现，可追溯。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 100，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §8.2 E-T21-5 回写 ruling 100 ②：smart router 在策略运行前按容量过滤档位 | `router::smart::hook::SmartCtx::resolve`、`inference::pipeline::{smart_state, router_fallback, route_smart}`、`inference::group_output_capacity`、`covers_requested_output`；测试 `app::inference::smart_complexity::a_tier_too_small_for_the_caller_cap_is_skipped_and_the_big_one_serves_it_unchanged` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 100 补行）
+
+**核对范围**：本节一行与设计 §8.2 E-T21-5 段 ruling 100 回写的 ②。**正向**：有一行（① 见 P4 计划）。**反向**：只追加该实现，可追溯。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（2026-12-06，lane billing-controls）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记审计 P2-1（常设规则，失败关闭）。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §8.19.5 请求级控制与附录 A.3.13.8 `x-litellm-disable-callbacks`（[协调方按推荐裁定 2026-12-06：依 ruling 14/71 与失败关闭常设规则]） | 旧头不再属于 `FOREIGN_HEADERS`（静默丢弃），改入 `legacy::HEADERS`，以 400 `Unknown` 拒绝并指名 `x-litellm-disable-integrations`；设计两处表述合并为一 | Task 8 补丁：`crates/domain/src/controls/{mod,legacy}.rs` |
+| A.3.13.8 验收 | 旧头拒绝且不触达上游 | `app::inference::request_control_rows::a_disable_callbacks_header_is_refused_naming_its_successor_before_any_upstream_call`、`app::inference::request_control_effects::headers_other_components_own_are_not_controls_and_legacy_headers_name_their_successor`、`domain::controls::headers_carry_scalars_and_comma_lists` |
+
+**双向审查结论**：正向与反向均无未处理项；提交 `fix(controls): refuse x-litellm-disable-callbacks ...` 只改上表所列文件与用例。
+
+## 设计 ↔ 计划对照表补行（2026-12-06，复审 N5 测试文件部分，price-missing-ssot lane）
+
+| 设计条目 | 计划任务 / 交付 | 说明 |
+|---|---|---|
+| §7.5 桥接（用户裁定 2026-12-06：ruling 72，B10 删除） | N5 测试部分：`suite/app/bridge/b7_b10.rs` → `b7_b9.rs`、`recorded_b6_b10.rs` → `recorded_b6_b9.rs`（`git mv`，文件实含 B7–B9 与 B6–B9 用例），`mod.rs`、`docs/parity/ledger.toml`、live-acceptance register 与本计划 Task 的过滤串同步 | 过滤 `app::bridge::b7_b9`、`app::bridge::recorded_b6_b9` |
+
+**双向审查结论**（2026-12-06）：正向——ruling 72 的测试命名残留一行；反向——本行回指 §7.5 / ruling 72，无超范围项。不匹配清单：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 125，lane caps-refuse）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记 [协调方按推荐裁定 2026-12-06：ruling 125]（来源 reaudit-2026-12-06c 附录 A 的 I10、I12）。
+
+| 设计条目 | 内容 | 任务 |
+|---|---|---|
+| §7.5.3 B8 `thinkingConfig.thinkingBudget`：拒绝 | 目标为 messages 时客户端写明的预算 ≥ `max_tokens` 以 400 `thinking_budget_above_limit` 拒绝，`param` 为该字段，任何策略下不下调；小于上限照常 Mapped | Task 13 补丁：`crates/app/src/bridge/b7.rs`（`messages_thinking` 带 `max_tokens`）、`crates/app/src/bridge/lossy.rs`（`BridgeError::ThinkingBudgetNotBelowOutputCap`）、`crates/api-http/src/error.rs`（代码与 `param`）；用例 `app::bridge::b7_b9::b8_to_messages_thinking_budget_not_below_max_tokens_is_refused_with_the_limit_named` |
+| §7.5.3 B1、B6 档位预算 | `reasoning_effort` 按档位表换算的预算是服务端取值，仍保持在 `max_tokens` 以下（`sendable_thinking` 注释写明）；原用例 `b1_thinking_budget_stays_below_max_tokens`、`b6_thinking_budget_stays_below_max_tokens` 不变 | Task 12 补丁：`crates/app/src/bridge/b1.rs` 注释；strict-scan `CLAMP_ALLOWLIST` 一行写明理由 |
+| §7.4.3 规则 4：`clamps` 不得指向上限参数 | 输出上限字段与 `n`、`top_logprobs`、`max_tool_calls`、`best_of`、`logprobs`、`dimensions` 上的钳制在加载期以 `SpecError::ClampOnLimit` 拒绝；采样参数仍可钳制；内置 spec 无此类钳制 | Task 11 补丁：`crates/infra-providers-core/src/params.rs`（`ParamShape::is_limit`、`LIMIT_PARAMS`）、`validate.rs`、`spec.rs`；用例 `infra_providers::spec::a_clamp_on_a_limit_parameter_is_refused_at_spec_load`；`cap_config_that_removes_or_raises_it_is_rejected` 改为期待拒绝，`apply_never_drops_or_raises_the_cap` 改名 `apply_never_drops_lowers_or_raises_the_cap` |
+
+**双向审查结论**：核对范围为设计 §7.5.3 B8 表 `thinkingBudget` 行与 §7.4.3 规则 4 的 ruling 125 回写，以及 lane caps-refuse 的 bridge 与 providers 两个提交。正向，两处回写各有实现与用例行，B1/B6 档位预算保留的理由单列一行；反向，两个提交的每处改动都追溯到上表，`api-http/src/error.rs` 是新错误变体的必需映射。不匹配项：裁定原文写"chat→Messages"，但 chat 请求没有客户端写明的 `thinking.budget_tokens`（未知键由 `rec.unknown` 处理），客户端写明的预算只来自 B8，处理为在 B8→messages 拒绝、档位预算保留并在设计回写中写明。
+
+## 设计 ↔ 计划对照表补行（2026-12-06，lane extra-allowlist，ruling 122）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+| 设计条目 | 计划任务 / 交付 | 测试 |
+|---|---|---|
+| §7.2 ruling 122：app 唯一闸门（`unknown_keys`、`attempt::prepare` → `extra_gate::screen`，drop 只去顶层键） | `crates/app/src/inference/{extra_gate,attempt,mod}.rs` 与每个 `CallEndpoint` 实现 | `app::inference::extra_gate::*` |
+| §7.2 ruling 122：`Provider::accepted_extra` 来源（矩阵、规格 `nested`、chat 缓存标记、`ServiceImpl::accepted_extra`、`MESSAGES_NESTED_EXTRA`） | `ports/src/provider.rs`、`infra-providers-core/src/{spec,validate,services,adapter,params}.rs`、Anthropic、Bedrock、Vertex、azure_ai 适配器、`openai.toml` | `infra_providers::extra_allowlist::*` |
+| §7.2 ruling 122：规格 `nested` 加载校验 | `validate::nested_key_ok`、`SpecError::InvalidNestedKey` | `infra_providers::extra_allowlist::a_nested_key_below_a_field_the_type_does_not_name_fails_validation` |
+| §7.2 ruling 122：Messages count_tokens 同名单 | `inference::count_tokens::ask` | 不在本 lane 新增用例（由闸门单元用例覆盖路径名单） |
+| §7.2 ruling 122：Gemini generateContent 的 generationConfig/thinkingConfig/functionCall | `inference::gemini_native::reject_unknown_generation_config` | `app::inference::gemini_native::generate_content_unknown_generation_config_key_is_refused` |
+| §7.2 / V11 身份透传：mistral moderations | `native_services/mistral_moderations.rs` | `infra_providers::extra_allowlist::mistral_moderations_unknown_field_is_refused_and_the_body_is_built_from_typed_fields` |
+| §8.23.7 ruling 122：A2A params 白名单与 push 配置 | `agents/call.rs::{screened_params, method_params, pushes}` | `app::agents::call::a2a_message_send_unknown_param_or_push_config_is_refused_unsent` |
+| §8.23.3 ruling 122：extraction / SystemOne 嵌套键 | `domain/src/decisions/{extraction,systemone}.rs`、`app/src/platform/decisions/mod.rs` | `domain::decisions`（extraction 解析用例）、`app::platform::decisions::fields_that_name_a_resource_do_not_go_upstream` |
+| §7.2 ruling 122：搜索键 | `ports/src/search.rs::accepted_search_extra`、`search/caller.rs::serve` | `app::inference::search_call::search_unknown_field_is_refused_at_the_gateway` |
+| §7.2 ruling 122：OpenAI vector store | `infra-providers-openai/src/vector_stores.rs::no_extra` | `infra_providers::openai_resources::vector_store_create_attach_search_with_unknown_field_are_refused` |
+| §8.23.21 ruling 122：UI 插件请求头白名单 | `domain/src/platform/ui_plugin.rs::REQUEST_FORWARDED` | `domain::ui_plugin::ui_plugin_proxy_forwards_only_allowlisted_headers` |
+| §8.23.3 ruling 136：删除 `SystemOneQuestion` / `IrQuestion` 请求侧 `extra` 与 app `question_extra` 检查 | `domain/src/decisions/{ir,systemone,openai}.rs`、`app/src/platform/decisions/mod.rs`、golden `systemone_to_ir_*` | `domain::decisions::systemone_to_ir_golden_per_question_kind`、`domain::decisions::systemone_question_unknown_key_is_refused_and_the_body_names_only_format_keys` |
+| §8.23.7 ruling 136：A2A 1.0 形状 params 拒绝 | `agents/call.rs::screened_params`（已有） | `app::agents::call::a2a_message_send_unknown_param_or_push_config_is_refused_unsent` |
+| §8.23.21 ruling 136：保持四头固定白名单 | `domain/src/platform/ui_plugin.rs::REQUEST_FORWARDED`（已有） | `domain::ui_plugin::ui_plugin_proxy_forwards_only_allowlisted_headers` |
+| ruling 123（realtime / Gemini Live 帧，V13–V15） | 不在计划内：lane realtime-frames | — |
+
+**双向审查结论**：正向——ruling 122 写回的每一条（§7.2 四项、§8.23.3、§8.23.7、§8.23.21）各有一行；反向——每个交付都回指 ruling 122 或 Appendix B 的 V 编号，无超范围项。不匹配清单：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 126，budget-fallbacks lane）
+
+**Spec:** docs/superpowers/specs/2026-10-31-rust-rewrite-design.md
+
+主表沿用上文，未改动。本表登记收尾审计 T6（`budget_fallbacks` 在 crates 中缺失）。
+
+| 设计条目 | 计划任务 / 实现 | 验收用例 |
+|---|---|---|
+| §8.3 Fallback"预算 fallback 链"：配置（`FallbackPolicy.budget`，请求不能指定） | `domain::router::fallback::{FallbackPolicy.budget, budget_chain}` | `domain::router::retry::the_budget_chain_is_never_chosen_by_an_upstream_error_and_keeps_each_group_once` |
+| §8.3 触发条件（第一次准入被所请求组自身的按模型预算拒绝；owner 整体预算不触发） | `domain::router::fallback::opens_budget_chain`、`inference::pipeline::{serve, budget_fallback}` | `domain::router::retry::only_a_budget_on_the_requested_group_itself_opens_its_budget_chain`、`app::inference::budget_fallbacks::an_owner_budget_breach_does_not_open_the_budget_chain` |
+| §8.3 目标重新授权（可见范围 SSOT），调用者不可见的跳过 | `router::Router::budget_fallback_targets` 与 `fallback_targets` 共用 `authorized_targets` → `fallback_target` | `app::inference::budget_fallbacks::a_budget_fallback_the_caller_cannot_see_is_not_used_and_the_breach_is_402` |
+| §8.3 目标按自己的价格独立准入，命中后为服务组并标记 fallback | `inference::pipeline::{budget_fallback, retarget}`、`Frozen.budget_from`、`requested_group_id`、`attempt::serve_upstream` 的已尝试路径 | `app::inference::budget_fallbacks::a_model_budget_breach_is_served_by_the_budget_fallback_at_its_own_price` |
+| §8.3 价格缺失按 `price_missing` 拒绝，不 clamp | 同上（`bound_over` + 准入） | `app::inference::budget_fallbacks::an_unpriced_budget_fallback_is_refused_price_missing_and_nothing_is_sent` |
+| §8.3 目标自身预算拒绝时试下一个 | 同上 | `app::inference::budget_fallbacks::a_budget_fallback_over_its_own_budget_is_passed_over_for_the_next` |
+| §8.3 无预算链时 402 照旧（通用链不是预算链） | 同上 | `app::inference::budget_fallbacks::a_model_budget_breach_without_a_budget_fallback_is_402_and_nothing_is_written` |
+| §8.3 / §8.23.18 校验：自引用、成环、owner 可用性、全局默认值 | `domain::admin::fallback_graph::{every_target, check, check_defaults}` | `domain::fallback_graph::a_budget_chain_is_checked_like_the_other_chains` |
+| §8.23.18 管理接口 body/回复增加 `budget`；被预算链引用的组不能删除 | `app::admin::routing::{FallbackDraft.budget, put_fallbacks, check_graph}`、`api_http::admin::routing::{FallbackBody, FallbacksReply}`、`infra_postgres::admin_models::fallback_referrers` | `app::admin::models_admin::delete_group_named_only_by_a_budget_chain_is_refused` |
+| §8.3 不触发：重试或其他 fallback 的准入、smart router 组、`disable_fallbacks`、单次 attempt | `inference::pipeline::budget_fallback` 的前置判断 | 由上列用例覆盖重试外的主路径；smart、`disable_fallbacks`、单次 attempt 三个分支没有专门用例（变异候选） |
+| 附录 A.3.3 `model_max_budget_limiter` 行 | 状态保持"实现中"，待 RC 运行验收（ruling 128 口径） | 同上六个 `app::inference::budget_fallbacks::*` |
+
+### 双向审查结论（ruling 126 补行）
+
+**核对范围**：设计 §8.3"预算 fallback 链"各小项（配置、触发、可证明未计费、逐个尝试、命中后、不触发、差异、测试）、§8.23.18 的 `budget` 回写与附录 A.3.3 行，对上表 11 行。**正向**：每个小项至少一行；"差异"（key 级改为组级、旧数据不导入）是设计说明，没有代码任务。**反向**：表中每个实现都回指 §8.3、§8.23.18 或 A.3.3，没有超范围项。**不匹配清单**：不触发的三个分支（smart、`disable_fallbacks`、单次 attempt）没有专门用例，已在表中写明并列为变异候选，未改设计。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 130，closure-code-gaps lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §A.3.13.1 `model` 逗号分隔（批量多模型）拒绝：模型组解析之前 400 `invalid_request`，错误信息点名 `model`，不发上游 | Task 8 补丁：`app::inference::pipeline` `freeze` 在 `resolve_requested_model` 之前调用 `names_several_models`；测试 `app::inference::request_control_rows::a_comma_separated_model_is_refused_before_any_upstream_call_even_when_each_name_resolves` | 已实现，待编译验证 |
+| §A.3.13.1 名字解析不命中含逗号的名字，通配符 `*` 永不捕获逗号（所有解析路径：推理、count_tokens、models 读取、agents） | `domain::admission::models::{names_several_models, resolve_model_group}`；测试 `domain::models::a_comma_separated_model_resolves_to_no_group_even_under_a_matching_wildcard` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 130 补行）
+
+**核对范围**：本节两行与设计 §A.3.13.1"`model` 逗号分隔"行的 ruling 130 注。**正向**：拒绝时点与解析不命中各一行。**反向**：改动文件（`domain/admission/models.rs`、`app/inference/pipeline.rs`、上述两个测试）都追溯到上表。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（协调方按推荐裁定 2026-12-06：ruling 138，closure-code-gaps lane 第二轮）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §A.3.13.1 `stream_timeout`、`x-litellm-stream-timeout`：收窄值写入 `ttft` 与 `idle` 并到达上游调用 | Task 21 补丁：`app::inference::controls::call_policy`；测试 `app::inference::controls::a_stream_timeout_shorter_than_a_silent_upstream_ends_the_stream_with_an_error_and_no_done` | 已实现，待编译验证 |
+| §A.3.13.1 `timeout`、`request_timeout`、`x-litellm-timeout`：经 `total_non_stream` 到达上游（核对，无改动） | 既有 `call_policy` → `CallPolicy.timeouts` → 适配器 `attempt_deadline`；测试 `app::inference::controls::a_request_timeout_shorter_than_a_slow_upstream_ends_the_call_as_a_timeout_and_never_cools_the_deployment` | 已核对 |
+
+### 双向审查结论（ruling 138 补行）
+
+**核对范围**：本节两行与设计 §A.3.13.1 `stream_timeout` 行的 ruling 138 注与 `timeout` 行。**正向**：stream_timeout 生效与 timeout 核对各一行。**反向**：改动文件（`app/inference/controls.rs`）追溯到上表。**不匹配清单**：无。

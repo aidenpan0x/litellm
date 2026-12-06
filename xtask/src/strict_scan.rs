@@ -8,6 +8,19 @@ pub enum ScanRule {
     DirectEnvRead,
     DirectSkipFileWrite,
     LiveTestWithoutGate,
+    SelectStar,
+    RetypedRefusalReason,
+    /// `.min(`/`.clamp(` on a line that names a client-derived limit, outside `CLAMP_ALLOWLIST`:
+    /// a cap refuses, never clamps (ruling 125).
+    ClampedClientValue,
+    /// An `_actor` parameter inside an `impl ... *Flows for ...`: an admin service method that
+    /// ignores its caller has no authorization check (I76).
+    UnusedActorInFlows,
+    /// Another copy of `fn actor_orgs`/`fn actor_teams` outside `ACTOR_SCOPE_HELPER_ALLOWLIST`:
+    /// the admin reach comes from one helper (visible-scope SSOT).
+    ActorScopeHelperCopy,
+    /// An `AdminResource` variant that no authz matrix row names.
+    AdminResourceWithoutMatrixRow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,9 +31,26 @@ pub struct Violation {
 }
 
 const SCAN_ROOTS: [&str; 2] = ["tests/test_suite", "xtask"];
+/// Production roots: scanned for star projections in SQL, direct environment reads, retyped
+/// refusal reasons, clamped client limits, unused actors in admin flows and copies of the actor
+/// scope helpers; `SCAN_ROOTS` get the test rules.
+const SQL_ONLY_ROOTS: [&str; 1] = ["crates"];
+/// Macros whose first string literal is SQL checked at compile time; spelled in two halves so
+/// this file does not match itself. `true` marks the macros whose first argument is a type.
+const SQL_MACROS: [(&str, bool); 3] = [
+    (concat!("query", "!("), false),
+    (concat!("query_as", "!("), true),
+    (concat!("query_scalar", "!("), false),
+];
+const STAR_PRECEDERS: [&str; 4] = ["SELECT", "DISTINCT", "RETURNING", ","];
 const SKIPPED_DIRS: [&str; 3] = ["target", "dist", ".git"];
 const IGNORE_NEEDLE: &str = concat!("#[", "ignore");
-const ENV_NEEDLES: [&str; 2] = [concat!("env::", "var("), concat!("env::", "var_os(")];
+const ENV_NEEDLES: [&str; 4] = [
+    concat!("env::", "var("),
+    concat!("env::", "var_os("),
+    concat!("env::", "vars("),
+    concat!("env::", "vars_os("),
+];
 const SKIP_FILE_NEEDLE: &str = concat!("skipped", ".tsv");
 const LIVE_CALLS: [&str; 2] = ["live::", "live_"];
 const LIVE_SUFFIX: &str = "_live";
@@ -30,8 +60,202 @@ const SKIP_FILE_ALLOWED: [&str; 4] = [
     "xtask/src/parity/cli.rs",
     "xtask/src/release.rs",
 ];
+/// The refusal reasons `Unboundable::refused_under_every_scope` compares as strings (ruling 71).
+/// A retyped literal that drifts would admit an unpriced call on a zero bound, so production code
+/// names the domain constants. Spelled in two halves so this file does not match itself.
+const REFUSAL_REASON_NEEDLES: [&str; 3] = [
+    concat!("\"price", "_missing\""),
+    concat!("\"price", "_required\""),
+    concat!("\"bound", "_required\""),
+];
 
-pub const ENV_ALLOWLIST: [(&str, &str); 23] = [
+/// Files under `crates` that may spell a refusal reason as a literal: the definitions, and names
+/// that share the text but are not a refusal reason.
+pub const REFUSAL_REASON_ALLOWLIST: [(&str, &str); 3] = [
+    (
+        "crates/domain/src/cost/bound.rs",
+        "defines the refusal reason constants",
+    ),
+    (
+        "crates/app/src/alerting/detectors_spend.rs",
+        "alert kind for settlements that reported unpriced meters",
+    ),
+    (
+        "crates/infra-postgres/src/billing/settle.rs",
+        "evidence key of the meters a settlement reported unpriced",
+    ),
+];
+
+const CLAMP_CALLS: [&str; 2] = [".min(", ".clamp("];
+/// Words that mark a line as handling a limit the client may have set (reaudit 2026-12-06c
+/// appendix A); `max_turn` also covers `max_turn_secs`.
+const CLIENT_LIMIT_NEEDLES: [&str; 15] = [
+    "asked",
+    "body.",
+    "request.",
+    "req.",
+    "input.",
+    "budget",
+    "timeout_secs",
+    "max_turn",
+    "top_k",
+    "top_n",
+    "limit",
+    "count",
+    "max_results",
+    "maxOutputTokens",
+    "max_tokens",
+];
+
+/// Clamps under `crates` that the scan accepts: `(file, text on the line, reason)`. The text
+/// keeps an entry on its line when other lines of the file move. Each reason says why the value
+/// is not a client limit lowered in silence (reaudit 2026-12-06c appendix A, OK rows).
+pub const CLAMP_ALLOWLIST: [(&str, &str, &str); 26] = [
+    (
+        "crates/api-http/src/inbound.rs",
+        "limit.max_bytes.min(length)",
+        "a declared Content-Length above the maximum is refused first; this only picks the read bound",
+    ),
+    (
+        "crates/app/src/bridge/b1.rs",
+        "budget.min(max_tokens - 1)",
+        "the effort-table budget of a reasoning_effort tier is a server value; a budget the client states at or above max_tokens is refused (ruling 125)",
+    ),
+    (
+        "crates/app/src/identity/scim.rs",
+        "query.count.unwrap_or(DEFAULT_PAGE).clamp(0, MAX_PAGE)",
+        "SCIM `count` is truncated by the server (RFC 7644 3.4.2.4), the pagination exception of design 5227",
+    ),
+    (
+        "crates/app/src/inference/audio.rs",
+        "body.saturating_add(size).min(data.len())",
+        "index arithmetic inside an audio container",
+    ),
+    (
+        "crates/app/src/inference/controls.rs",
+        "(*count).min(max_retries)",
+        "operator retry counts narrowed to the accepted num_retries; a wider num_retries is refused in domain controls",
+    ),
+    (
+        "crates/app/src/inference/rag/query.rs",
+        "self.limits.rerank_timeout",
+        "deadline: the earlier of the parent deadline and the operator rerank timeout",
+    ),
+    (
+        "crates/app/src/integrations/payloads.rs",
+        "let messages_budget = ",
+        "logging payload cut to the policy max_content_bytes (stored log content, not a request)",
+    ),
+    (
+        "crates/app/src/integrations/payloads.rs",
+        "let response_budget = ",
+        "logging payload cut to the policy max_content_bytes (stored log content, not a request)",
+    ),
+    (
+        "crates/app/src/mcp/call.rs",
+        "asked.max(Money::ZERO).min(reserved)",
+        "a guardrail cost override settles at no more than the reservation; the excess is logged",
+    ),
+    (
+        "crates/app/src/passthrough/mod.rs",
+        "target.body_limit.min(MAX_BODY_BYTES)",
+        "internal memory bound for reading a batch-create response; a larger one fails, it is not cut",
+    ),
+    (
+        "crates/app/src/platform/decisions/mod.rs",
+        "self.limits.max_image_bytes.min(remaining)",
+        "fetch budget from two operator limits; an image over it is refused",
+    ),
+    (
+        "crates/app/src/resources/files.rs",
+        "declared.min(limit.file_bytes)",
+        "upload reservation size; bytes past the limit are refused with 413, not cut",
+    ),
+    (
+        "crates/app/src/router/queue.rs",
+        "self.limits.poll.min(left)",
+        "poll pause bounded by the remaining deadline",
+    ),
+    (
+        "crates/app/src/sandbox/session.rs",
+        "profile.max_turn_seconds.min(lifetime_secs)",
+        "the operator's turn cap held within the session lifetime the client narrowed (ruling 134); no client value is lowered",
+    ),
+    (
+        "crates/app/src/session/engine.rs",
+        "self.cfg.limits.max_turn_window",
+        "billing observation bounded by the operator turn window, which closes there",
+    ),
+    (
+        "crates/client/src/request.rs",
+        "w.min(MAX_RETRY_AFTER)",
+        "the SDK bounds the server's Retry-After",
+    ),
+    (
+        "crates/domain/src/guardrails/cel_cost.rs",
+        "list_len)",
+        "static CEL cost estimate bounded by the configured list length",
+    ),
+    (
+        "crates/domain/src/identity/session.rs",
+        "left.min(limit)",
+        "session lifetime: the earlier of the idle and the absolute expiry",
+    ),
+    (
+        "crates/domain/src/mcp/semantic.rs",
+        "k.min(self.top_k)",
+        "the MCP semantic-filter top_k override narrows the platform setting (design 5227 exception)",
+    ),
+    (
+        "crates/domain/src/smart_routing/complexity/post.rs",
+        "asked.min(ceiling)",
+        "ruling 10: the smaller of the caller's cap and the tier cap",
+    ),
+    (
+        "crates/infra-providers-anthropic/src/chat.rs",
+        "budget.min(max_tokens.saturating_sub(1))",
+        "the thinking budget comes from the server's reasoning_effort table; below the minimum it is refused",
+    ),
+    (
+        "crates/infra-providers-anthropic/src/lib.rs",
+        "counted.min(window)",
+        "input bound held to the context window (a bound, it limits nothing sent)",
+    ),
+    (
+        "crates/infra-providers-aws/src/nova_sonic.rs",
+        "cap.min(DEFAULT_MAX_TOKENS)",
+        "server default when the client sent none; a client value above the cap is refused by RealtimeEndpoint::refuse_client",
+    ),
+    (
+        "crates/infra-providers-core/src/deadline.rs",
+        "end.min(request_budget)",
+        "connect deadline bounded by the total deadline",
+    ),
+    (
+        "crates/infra-redis/src/mcp.rs",
+        "limit.min(MAX_INDEX_READ)",
+        "internal owner-index read bound; callers pass internal limits",
+    ),
+    (
+        "crates/infra-redis/src/mcp.rs",
+        "limit.min(MAX_PAGE)",
+        "an mcp-sessions limit outside 1..=200 is refused earlier (app mcp/sessions.rs LimitOutOfRange); defensive",
+    ),
+];
+
+const ACTOR_SCOPE_HELPERS: [&str; 2] = ["fn actor_orgs(", "fn actor_teams("];
+
+/// Files under `crates` that may define `fn actor_orgs`/`fn actor_teams`.
+pub const ACTOR_SCOPE_HELPER_ALLOWLIST: [(&str, &str); 1] = [(
+    "crates/app/src/platform/mod.rs",
+    "the one admin reach helper of the platform resources",
+)];
+
+const ADMIN_RESOURCE_FILE: &str = "crates/domain/src/authz.rs";
+const ADMIN_RESOURCE_ENUM: &str = "pub enum AdminResource {";
+const AUTHZ_MATRIX_FILE: &str = "tests/test_suite/fixtures/admin/authz_matrix.toml";
+
+pub const ENV_ALLOWLIST: [(&str, &str); 24] = [
     (
         "tests/test_suite/src/live.rs",
         "the live gate reads the mode and the required variables",
@@ -120,6 +344,46 @@ pub const ENV_ALLOWLIST: [(&str, &str); 23] = [
     (
         "tests/test_suite/src/console.rs",
         "the frontend harness reads the network and browser opt-in switches and hands PATH and HOME to node and playwright",
+    ),
+    (
+        "tests/test_suite/bin/stdio_mcp_fixture.rs",
+        "stdio MCP stand-in dumps the environment it was launched with so tests see what the runner passed",
+    ),
+];
+
+/// Production files under `crates` that read the process environment, each with the number of
+/// lines that do and the design rule that allows it (the configuration itself never comes from
+/// the environment). A further read in a listed file fails the scan like one in any other file.
+pub const CRATE_ENV_READS: [(&str, usize, &str); 6] = [
+    (
+        "crates/infra-secrets/src/backends/env.rs",
+        1,
+        "the `secret://env/<VAR>` secret backend (design §8.13 bootstrap credentials of the cloud secret backends, appendix A.3.5 local row)",
+    ),
+    (
+        "crates/infra-cloud-auth/src/azure.rs",
+        1,
+        "Azure host credential chain: environment service principal, workload identity, managed identity (appendix A.3.5 Azure AD row, design §8.13 host identity rule)",
+    ),
+    (
+        "crates/infra-cloud-auth/src/gcp.rs",
+        1,
+        "GCP application default credentials take only the file the environment names and the metadata server (design §8.14 cloud SDK boundary)",
+    ),
+    (
+        "crates/cli/src/store/mod.rs",
+        1,
+        "`ProcessEnv`, the one `EnvSource` of the client CLI: `LITELLM_API_KEY`, `LITELLM_CONFIG_DIR`, `HOME`, `CODEX_HOME` (P11 plan S2 and Task 14, design §8.27.1)",
+    ),
+    (
+        "crates/server/src/startup.rs",
+        1,
+        "names of legacy `OTEL_*` variables reported as ignored; values are never read (design §8.19.7)",
+    ),
+    (
+        "crates/infra-postgres/build.rs",
+        2,
+        "cargo-provided `CARGO_MANIFEST_DIR` and `OUT_DIR` of the build script",
     ),
 ];
 
@@ -236,6 +500,192 @@ fn line_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
     out
 }
 
+/// Refusal reasons spelled as literals in production code outside the allowlist.
+fn refusal_reason_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
+    if REFUSAL_REASON_ALLOWLIST
+        .iter()
+        .any(|(allowed, _)| *allowed == rel)
+    {
+        return Vec::new();
+    }
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            !is_pure_comment(line)
+                && REFUSAL_REASON_NEEDLES
+                    .iter()
+                    .any(|needle| line.contains(needle))
+        })
+        .map(|(index, _)| Violation {
+            path: path.to_path_buf(),
+            line: index + 1,
+            rule: ScanRule::RetypedRefusalReason,
+        })
+        .collect()
+}
+
+/// Environment reads in production code beyond what `CRATE_ENV_READS` allows for the file.
+fn crate_env_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
+    let allowed = CRATE_ENV_READS
+        .iter()
+        .find(|(file, _, _)| *file == rel)
+        .map_or(0, |(_, reads, _)| *reads);
+    let reads: Vec<usize> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| ENV_NEEDLES.iter().any(|needle| line.contains(needle)))
+        .map(|(index, _)| index + 1)
+        .collect();
+    if reads.len() <= allowed {
+        return Vec::new();
+    }
+    reads
+        .into_iter()
+        .map(|line| Violation {
+            path: path.to_path_buf(),
+            line,
+            rule: ScanRule::DirectEnvRead,
+        })
+        .collect()
+}
+
+fn listed(allowlist: &[(&str, &str, &str)], rel: &str, line: &str) -> bool {
+    allowlist
+        .iter()
+        .any(|(file, text, _)| *file == rel && line.contains(text))
+}
+
+/// Clamps of a client-derived limit in production code outside `CLAMP_ALLOWLIST`.
+fn clamp_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            !is_pure_comment(line)
+                && CLAMP_CALLS.iter().any(|call| line.contains(call))
+                && CLIENT_LIMIT_NEEDLES
+                    .iter()
+                    .any(|needle| line.contains(needle))
+                && !listed(&CLAMP_ALLOWLIST, rel, line)
+        })
+        .map(|(index, _)| Violation {
+            path: path.to_path_buf(),
+            line: index + 1,
+            rule: ScanRule::ClampedClientValue,
+        })
+        .collect()
+}
+
+/// The byte ranges of the bodies of `impl ... *Flows for ...` blocks, the `flows!` form
+/// included: from the first `{` after the header to its matching brace.
+fn flows_impl_bodies(text: &str) -> Vec<(usize, usize)> {
+    let mut bodies = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let header = !is_pure_comment(line)
+            && line.find("Flows for ").is_some_and(|at| {
+                at > 0
+                    && line
+                        .as_bytes()
+                        .get(at - 1)
+                        .copied()
+                        .is_some_and(is_ident_byte)
+            });
+        if header
+            && let Some(open) = next_open_brace(text, offset)
+            && let Some(close) = matching_brace(text, open)
+        {
+            bodies.push((open, close));
+        }
+        offset += line.len();
+    }
+    bodies
+}
+
+/// `_actor` parameters inside admin flow implementations.
+fn unused_actor_violations(text: &str, path: &Path) -> Vec<Violation> {
+    let bodies = flows_impl_bodies(text);
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        let inside = bodies
+            .iter()
+            .any(|(open, close)| offset > *open && offset < *close);
+        if inside && !is_pure_comment(line) && line.contains("_actor:") {
+            out.push(Violation {
+                path: path.to_path_buf(),
+                line: index + 1,
+                rule: ScanRule::UnusedActorInFlows,
+            });
+        }
+        offset += line.len();
+    }
+    out
+}
+
+/// Definitions of `actor_orgs`/`actor_teams` outside `ACTOR_SCOPE_HELPER_ALLOWLIST`.
+fn actor_helper_violations(rel: &str, text: &str, path: &Path) -> Vec<Violation> {
+    if ACTOR_SCOPE_HELPER_ALLOWLIST
+        .iter()
+        .any(|(allowed, _)| *allowed == rel)
+    {
+        return Vec::new();
+    }
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            !is_pure_comment(line) && ACTOR_SCOPE_HELPERS.iter().any(|fun| line.contains(fun))
+        })
+        .map(|(index, _)| Violation {
+            path: path.to_path_buf(),
+            line: index + 1,
+            rule: ScanRule::ActorScopeHelperCopy,
+        })
+        .collect()
+}
+
+/// The variants of `AdminResource` with their lines: the identifiers of the enum body, doc
+/// comments and attributes skipped.
+fn admin_resource_variants(text: &str) -> Vec<(usize, &str)> {
+    let Some(start) = text.find(ADMIN_RESOURCE_ENUM) else {
+        return Vec::new();
+    };
+    let open = start + ADMIN_RESOURCE_ENUM.len() - 1;
+    let Some(body) = matching_brace(text, open).and_then(|close| text.get(open + 1..close)) else {
+        return Vec::new();
+    };
+    let first_line = line_of(text, open + 1);
+    body.lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let trimmed = line.trim();
+            let name = trimmed.strip_suffix(',').unwrap_or(trimmed);
+            let variant = !name.is_empty() && name.bytes().all(is_ident_byte);
+            variant.then_some((first_line + index, name))
+        })
+        .collect()
+}
+
+/// `AdminResource` variants that no row of the authz matrix names. A row names its resource as
+/// its third string.
+fn matrix_row_violations(root: &Path) -> Result<Vec<Violation>, XtaskError> {
+    let enum_path = root.join(ADMIN_RESOURCE_FILE);
+    let matrix_path = root.join(AUTHZ_MATRIX_FILE);
+    if !enum_path.is_file() || !matrix_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let source = std::fs::read_to_string(&enum_path)?;
+    let matrix = std::fs::read_to_string(&matrix_path)?;
+    Ok(admin_resource_variants(&source)
+        .into_iter()
+        .filter(|(_, name)| !matrix.contains(&format!("\", \"{name}\", \"")))
+        .map(|(line, _)| Violation {
+            path: enum_path.clone(),
+            line,
+            rule: ScanRule::AdminResourceWithoutMatrixRow,
+        })
+        .collect())
+}
+
 struct TestFn<'a> {
     name: &'a str,
     offset: usize,
@@ -320,6 +770,151 @@ fn gate_violations(text: &str, path: &Path) -> Vec<Violation> {
         .collect()
 }
 
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The content of the Rust string literal (`"..."`, `r"..."` or `r#"..."#`) starting at `at`,
+/// with the offset of its first content byte.
+fn string_literal(text: &str, at: usize) -> Option<(usize, &str)> {
+    let bytes = text.as_bytes();
+    if bytes.get(at) == Some(&b'"') {
+        let start = at + 1;
+        let mut index = start;
+        while let Some(byte) = bytes.get(index) {
+            match byte {
+                b'\\' => index += 2,
+                b'"' => return Some((start, text.get(start..index)?)),
+                _ => index += 1,
+            }
+        }
+        return None;
+    }
+    if bytes.get(at) != Some(&b'r') {
+        return None;
+    }
+    let hashes = bytes
+        .get(at + 1..)?
+        .iter()
+        .take_while(|b| **b == b'#')
+        .count();
+    let quote = at + 1 + hashes;
+    if bytes.get(quote) != Some(&b'"') {
+        return None;
+    }
+    let start = quote + 1;
+    let closing = format!("\"{}", "#".repeat(hashes));
+    let end = text.get(start..)?.find(&closing)?;
+    Some((start, text.get(start..start + end)?))
+}
+
+/// The SQL tokens with their byte offsets: upper-cased words and single punctuation bytes;
+/// string literals, quoted identifiers and comments are skipped.
+fn sql_tokens(sql: &str) -> Vec<(usize, String)> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while let Some(&byte) = bytes.get(index) {
+        let skip_to = match byte {
+            b'\'' | b'"' => bytes
+                .get(index + 1..)
+                .and_then(|rest| rest.iter().position(|b| *b == byte))
+                .map_or(bytes.len(), |end| index + end + 2),
+            b'-' if bytes.get(index + 1) == Some(&b'-') => sql
+                .get(index..)
+                .and_then(|rest| rest.find('\n'))
+                .map_or(bytes.len(), |end| index + end),
+            b'/' if bytes.get(index + 1) == Some(&b'*') => sql
+                .get(index..)
+                .and_then(|rest| rest.find("*/"))
+                .map_or(bytes.len(), |end| index + end + 2),
+            _ => index,
+        };
+        if skip_to != index {
+            index = skip_to;
+        } else if is_ident_byte(byte) {
+            let len = bytes.get(index..).map_or(0, |rest| {
+                rest.iter().take_while(|b| is_ident_byte(**b)).count()
+            });
+            let word = sql.get(index..index + len).unwrap_or_default();
+            tokens.push((index, word.to_ascii_uppercase()));
+            index += len;
+        } else {
+            if !byte.is_ascii_whitespace() {
+                tokens.push((index, char::from(byte).to_string()));
+            }
+            index += 1;
+        }
+    }
+    tokens
+}
+
+/// Offsets of the star projections in `sql`: a `*` or a qualified `alias.*` that directly
+/// follows SELECT, DISTINCT, RETURNING or a select-list comma. `count(*)`, a row value such as
+/// `f(t.*)` and a multiplication are not projections.
+fn star_projections(sql: &str) -> Vec<usize> {
+    let tokens = sql_tokens(sql);
+    let token = |at: usize| tokens.get(at).map(|(_, token)| token.as_str());
+    let mut out = Vec::new();
+    for (at, (offset, current)) in tokens.iter().enumerate() {
+        if current != "*" {
+            continue;
+        }
+        let qualified = at >= 2
+            && token(at - 1) == Some(".")
+            && token(at - 2).is_some_and(|word| word.bytes().all(is_ident_byte));
+        let head = if qualified { at - 2 } else { at };
+        if head > 0 && token(head - 1).is_some_and(|prev| STAR_PRECEDERS.contains(&prev)) {
+            out.push(*offset);
+        }
+    }
+    out
+}
+
+/// Star projections inside the SQL text of the compile-time checked sqlx macros (design §3:
+/// every query names its columns).
+fn sql_violations(text: &str, path: &Path) -> Vec<Violation> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    for (needle, typed) in SQL_MACROS {
+        let mut from = 0usize;
+        while let Some(found) = text.get(from..).and_then(|rest| rest.find(needle)) {
+            let at = from + found;
+            from = at + needle.len();
+            if at > 0 && bytes.get(at - 1).copied().is_some_and(is_ident_byte) {
+                continue;
+            }
+            let mut arg = from;
+            if typed {
+                match text.get(arg..).and_then(|rest| rest.find(',')) {
+                    Some(comma) => arg += comma + 1,
+                    None => continue,
+                }
+            }
+            while bytes.get(arg).is_some_and(u8::is_ascii_whitespace) {
+                arg += 1;
+            }
+            let Some((start, sql)) = string_literal(text, arg) else {
+                continue;
+            };
+            out.extend(star_projections(sql).into_iter().map(|offset| Violation {
+                path: path.to_path_buf(),
+                line: line_of(text, start + offset),
+                rule: ScanRule::SelectStar,
+            }));
+        }
+    }
+    out.sort_by_key(|violation| violation.line);
+    out
+}
+
+fn relative(root: &Path, file: &Path) -> String {
+    file.strip_prefix(root)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 pub fn scan(root: &Path) -> Result<Vec<Violation>, XtaskError> {
     let mut files = Vec::new();
     for scan_root in SCAN_ROOTS {
@@ -328,16 +923,31 @@ pub fn scan(root: &Path) -> Result<Vec<Violation>, XtaskError> {
             rust_files(&dir, &mut files)?;
         }
     }
+    let mut sql_only = Vec::new();
+    for scan_root in SQL_ONLY_ROOTS {
+        let dir = root.join(scan_root);
+        if dir.is_dir() {
+            rust_files(&dir, &mut sql_only)?;
+        }
+    }
     let mut violations = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(&file)?;
-        let rel = file
-            .strip_prefix(root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = relative(root, &file);
         violations.extend(line_violations(&rel, &text, &file));
         violations.extend(gate_violations(&text, &file));
+        violations.extend(sql_violations(&text, &file));
     }
+    for file in sql_only {
+        let text = std::fs::read_to_string(&file)?;
+        let rel = relative(root, &file);
+        violations.extend(sql_violations(&text, &file));
+        violations.extend(refusal_reason_violations(&rel, &text, &file));
+        violations.extend(crate_env_violations(&rel, &text, &file));
+        violations.extend(clamp_violations(&rel, &text, &file));
+        violations.extend(unused_actor_violations(&text, &file));
+        violations.extend(actor_helper_violations(&rel, &text, &file));
+    }
+    violations.extend(matrix_row_violations(root)?);
     Ok(violations)
 }

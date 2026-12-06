@@ -102,6 +102,7 @@ use litellm_ports::integration::{
 };
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::ops::Role;
+use litellm_ports::platform::AdminReach;
 use litellm_ports::telemetry::ServiceMetrics;
 use litellm_util::redaction::{DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH, SecretRedactor};
 use litellm_util::secret::SecretValue;
@@ -145,7 +146,7 @@ impl EmailSender for PlatformMailer {
         Box::pin(async move {
             let rows = self
                 .channels
-                .channels()
+                .channels(&AdminReach::All)
                 .await
                 .map_err(|_| EmailError::Retryable)?;
             let row = rows
@@ -295,13 +296,15 @@ impl Core {
     }
 
     /// Invitation links reach the invited address through the platform SMTP channel only.
-    pub(crate) fn invitation_delivery(&self) -> MailDelivery {
+    /// The mail is an event mail: it is sent only while `gate` grants `email_events` (ruling 74).
+    pub(crate) fn invitation_delivery(&self, gate: Arc<dyn RuntimeGate>) -> MailDelivery {
         EmailInvitationDelivery::new(
             PlatformMailer {
                 channels: Arc::clone(&self.alerts) as Arc<dyn AlertAdminRepo>,
                 env: Arc::clone(&self.env) as Arc<dyn ChannelEnv>,
             },
             Arc::clone(&self.alerts) as Arc<dyn EmailEventSettings>,
+            gate,
         )
     }
 }
@@ -506,6 +509,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         ),
         Arc::new(ManifestDrivers),
         draw,
+        Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(parts.pools)),
     ));
     let guardrail_logging = Arc::new(GuardrailLogging::new(Arc::new(PgGuardrailResults::new(
         parts.pools,
@@ -683,7 +687,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         usage: Arc::new(GuardrailUsage::new(PgGuardrailUsage::new(parts.pools))),
     }));
 
-    let detectors = match alerts.detector_settings().await {
+    let detectors = match alerts.detector_settings(&AdminReach::All).await {
         Ok(rows) => detector_settings(&rows),
         Err(error) => {
             tracing::warn!(%error, "detector_settings_unavailable: the designed defaults are used");

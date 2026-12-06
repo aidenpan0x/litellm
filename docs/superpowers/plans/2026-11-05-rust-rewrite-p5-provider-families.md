@@ -905,7 +905,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 **Interfaces:** Consumes Task 9、9b、9c、19a。Produces 端点：dashscope 与 qwen_ai_platform、qwencloud 的 rerank、img、imgedit、tts，edenai 的 img、stt、tts，minimax 的 tts，tencent 的 img、imgedit，cometapi、modelscope 的 img，openrouter 的 img、imgedit，deepinfra、huggingface、nvidia_nim、hosted_vllm 的 rerank，ovhcloud 与 hosted_vllm 的 stt，hosted_vllm 与 litellm_proxy 的 imgedit 与 img。
 
 - [ ] **Step 1: 核对并写失败测试**：逐端点判定 OpenAI 形或非 OpenAI 形并写入台账 `note`，用例 `d_services_every_declared_endpoint_has_a_spec_service_or_a_native_impl`（缺落点必须失败）、`d_services_requests_match_declared_paths_and_auth`（`FaultProxy` 捕获）、`d_services_hard_budget_without_evidence_is_unboundable`、`dashscope_async_task_header_is_declared_static`、`d_services_urls_go_through_url_policy`。live：`e2e::p5_d_services_live::*`。
-- [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现并注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_d_services infra_postgres::catalog`，期望 PASS。
+- [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现并注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_d_services infra_postgres::catalog`（`p5_d_services` 模块不存在，本任务用例在 `infra_providers::vendor_media_services` 与 `infra_providers::rerank_services`）[closure-docs 2026-12-06，复审 2026-12-06c T15]，期望 PASS。
 - [ ] **Step 5: 提交** `feat(compat): add call-shape services for the quirk providers`。
 
 #### Task 33c: D 批资源、作业与实时服务
@@ -914,7 +914,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 **Interfaces:** Consumes Task 10、19a，P4 Task 4 的 `VideoProvider`、`FilesProvider`、`RealtimeProvider`，Task 19 的 `failed_job_billing`。
 
 - [ ] **Step 1: 核对并写失败测试**：`d_resources_every_declared_endpoint_has_a_spec_service_or_a_native_impl`、`video_failed_billing_follows_the_deployment_declaration`、`files_upload_and_download_stream_without_buffering`、`meta_realtime_turn_usage_is_read_per_turn`、`job_refs_and_resource_ids_never_appear_in_debug_or_logs`。live：`e2e::p5_d_resources_live::*`。
-- [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现并注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_d_resources infra_postgres::catalog`，期望 PASS。
+- [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现并注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_d_resources infra_postgres::catalog`（`p5_d_resources` 模块不存在，本任务用例在 `infra_providers::video_tasks`）[closure-docs 2026-12-06，复审 2026-12-06c T15]，期望 PASS。
 - [ ] **Step 5: 提交** `feat(compat): add job, resource and realtime services for the quirk providers`。
 
 ---
@@ -1144,7 +1144,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 - [ ] **Step 1: 核对并写失败测试**：BT-M 通用用例（`g6`），另加 `g6_collection_names_are_validated_before_use`（含注入字符串与路径穿越，改坏版本：拼接未校验名称必须失败）、`valkey_connection_target_goes_through_the_address_policy`（含解析后指向内网、IPv4 映射 IPv6，改坏版本：只检查主机名必须失败）、`vector_search_result_count_and_size_are_capped`、`sidecar_url_goes_through_url_policy`、`vector_store_is_pinned_to_a_single_deployment`、`opensearch_basic_and_sigv4_are_selected_by_credential_kind`、`opensearch_and_s3_vectors_hosts_are_derived_from_validated_region_or_url_policy`、`valkey_commands_are_restricted_to_an_allowlist`（只放行向量检索所需的命令，`FLUSH*`、`CONFIG`、`EVAL`、`KEYS` 等被拒，改坏版本：放行任意命令必须失败）、`ragflow_vector_store_calls_use_the_ragflow_credential_only`。live：`e2e::p5_g6_live::*`（milvus、mongodb、pg_vector、valkey、opensearch 为 T0，s3_vectors 为 T2）。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 创建 crate、实现与装配，台账更新。**
-- [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_g6`，`xtask deps` 单独运行，期望 PASS。
+- [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_g6`（`p5_g6` 模块不存在，本任务用例在 `infra_providers::vector_store_search`，如 `valkey_address_outside_the_deployment_policy_is_refused_before_connecting`、`a_result_count_outside_one_to_fifty_is_refused_not_clamped`）[closure-docs 2026-12-06，复审 2026-12-06c T15]，`xtask deps` 单独运行，期望 PASS。
 - [ ] **Step 5: 提交** `feat(vector): add the g6 vector store providers`。
 
 ---
@@ -1289,7 +1289,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | §7.5.2 矩阵可达性：B6（responses） | responses 经 messages deployment | bridges-wiring 2026-12-05（9ea3bd63e9） |
 | §7.5.2 矩阵可达性：B7b、B7c（completions） | completions 经 messages / responses deployment，数组 prompt 仍逐条拆分 | bridges-wiring 2026-12-05（54cc49da8d） |
 | §7.5.2 矩阵可达性：B9a–c（interactions，`background=false`） | interactions 经 chat / messages / responses deployment，入口闸门先于桥接 | bridges-wiring 2026-12-05（f46a6c4475） |
-| §7.5.2 矩阵可达性：B10a–c（a2a） | 不在计划内：A2A 只进 `AgentCaller`，无以模型组为后端的 agent，DESIGN-GAP 待用户裁定 | 无 |
+| §7.5.2 矩阵可达性：B10a–c（a2a） | ruling 72: deleted。[用户裁定 2026-12-06：ruling 72] B10 a2a↔chat 桥接删除，a2a 不是桥接源协议，A2A 只进 `AgentCaller`，a2a→chat 由 §8.23.7.1 文本契约实现（归 P9） | 已删除（7380fa29aa0） |
 | §6.4 `training_cost_per_token` | 覆盖价 | 5（键解析），P4 Task 19（端点），S3、S5（azure、vertex 的 ft） |
 | §6.4 目录字段到计量单位映射（余项） | 价格目录价格键的覆盖 | 2、5 |
 | §7.3.1 盘点口径 | 215 个 provider 与 17 个非 provider | 7（台账 215 行）、附录 B、44 |
@@ -1368,6 +1368,12 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 | §7.3.2、§8.18.3 D 表：D 批 video（volcengine、edenai、hosted_vllm）[实现期回写 2026-12-05，按 Python 参考，最终车道 compat-endpoint-leftovers] | volcengine 原生任务 `volcengine_video`（档位与秒数从成功任务读取，不采信上游自报费用，裁定 23），hosted_vllm multipart `hosted_vllm_video`，edenai 走通用 videos 服务 | 33c（用例在 `infra_providers::video_tasks`） |
 | §7.3.2 Task 19b xai files 列表 [用户裁定 2026-12-05：xAI 文件保留上传、读取、内容与删除，按 Python 增加列表（visible-scope SSOT），UD-22 作废] | 列表由网关资源行 `FilesService::list` 提供，只列调用方可见的文件，不调上游 GET /v1/files | 19b（用例 `infra_providers::p5_s2b::xai_files_retrieve_and_content_read_the_file_by_its_upstream_id`，列表可见性由 `api_http::files_routes::a_file_is_invisible_to_another_team_over_http` 覆盖） |
 | §7.3.2 原生协议家族 gemini 与云鉴权家族 vertex_ai 的裁定 44 回写（E-P5T22-10 之后） **[用户裁定 2026-12-05：裁定 44]** | int（gemini、vertex Gemini）、model_info（gemini；vertex 不适用，参考未实现）、stt（gemini 经 Interactions）、tts（vertex Gemini TTS 经 Cloud TTS）、imgedit（vertex Imagen）、vs（gemini File Search、vertex RAG Engine 与 Vertex AI Search；RAG 附加文件不向租户计费，用户裁定 2026-12-05）；tts 输入按 UTF-8 字节上界、无 usage 的转写与一元交互应答失败关闭；gemini 的 img、imgedit、video 与 vertex 上 Gemini 模型的同三项不适用（已下线） | 22（裁定 44 跟进） |
+| §7.3.5、附录 A.3.5 Azure AD 令牌的拒绝路径（final lanes 2026-12-06，审计 G12） | `ad_scope` 白名单（azure、azure_ai、azure_ai_agents，其余 `None`，`AzureAdSource` 拒绝）；`AzureAuth::client_secret_over` 伪 Entra 端点接缝；用例 `infra_cloud_auth::azure::*`、`infra_providers::azure_ai_agents::a_provider_that_is_not_azure_is_never_served_an_azure_ad_token` | 14（收尾，credential-live-bodies 车道，ba12caea97b） |
+| §7.3.5 `workload_identity` 选择的拒绝路径（审计 G13） | `federation_for` 与 `FederationRefusal`（组织、缺 id、其他 provider），`WorkloadIdentitySource` 只调用它；用例 `infra_cloud_auth::workload_identity::*` 的 `federation_for` 组 | 14（收尾，0a5f12b48b0） |
+| §7.3.5、E-LIVE-1 P5 live 用例实体（审计 G14） | `e2e::p5_token_live::*`（含新增 workload_identity 两例）、`e2e::p5_oci_live::chat_roundtrip`、`e2e::p5_device_live::*` 为真实厂商往返，缺环境时按 live_debts id 跳过 | 14、15、16（收尾，7541729135b） |
+| §7.4.6 违约记到运行中适配器所建 spec 的证明（审计 G17） | `AppendedSpecs` 保存建适配器时的 spec，`ServedSpecs::attested` 从中作答；用例 `infra_providers::appended_specs::{a_breach_is_charged_to_the_attestation_of_the_spec_the_running_adapter_was_built_from, a_spec_added_after_the_adapters_were_built_has_no_attestation_to_charge}` | 12（收尾，164738528a8） |
+| §7.4.6 违约后撤销输出上限可信度 [用户裁定 2026-12-06：ruling 88] | `AppendedSpecs` 实现 `CapTrust`（运行中 spec ∩ 最近证明集合），`SpecCostBound` 合取；`LoadReport.breached` 每次违约一次，`reload_once` 记 `appended_spec_attestation_breached`；用例 `infra_providers::spec::{a_revoked_cap_makes_every_new_bound_of_the_spec_unboundable_under_the_hard_budget_rule, a_spec_without_a_trust_source_keeps_its_declared_cap, a_breach_read_by_the_served_specs_revokes_the_running_cap_and_is_reported_once, a_running_unverified_spec_is_never_reported_breached}` | 12（收尾，4baa934b74f） |
+| §7.3.5、附录 A.3.5 Azure 云固定（协调方据既有规则裁定，2026-12-06） | `azure_client_secret.cloud` 白名单（public、us_government、china，缺省 public，其他值解析拒绝）；全部 Azure 构造点显式 cloud，不读 `AZURE_AUTHORITY_HOST`；用例 `infra_cloud_auth::azure::{each_allowed_cloud_sends_the_secret_to_its_own_entra_authority, an_authority_host_in_the_environment_does_not_move_where_the_secret_is_sent}`、`domain::credential::{an_azure_principal_names_one_of_the_allowed_clouds_and_defaults_to_the_public_cloud, an_azure_principal_naming_any_other_cloud_or_an_authority_url_is_refused}` | 14（收尾，97064a28e57） |
 
 ### 反向（任务 → 设计条目）
 
@@ -1777,3 +1783,53 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 - 无。"不在计划内"的各节在路线图中均归其他阶段，或属跨阶段约束与总述，本计划不承担交付。
 
 结论：双向无未处理项；`~/.claude/hooks/check-plan-traceability.sh` 的 C3、C4 对本计划通过。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 71，unpriced-admission lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §6.4 缺价拒绝对 P5 服务端点生效（媒体、interactions、stt、tts） | unpriced-admission lane G1：服务上界返回的 `price_missing` 经 `refused_under_every_scope` 在任何作用域拒绝；此前"refused at admission"的说法只在硬预算下成立，现已成立；测试补断言：`infra_providers::vendor_media_services::an_image_service_whose_model_has_no_catalog_price_is_refused_at_admission`、`infra_providers::google::vertex_audio`、`vertex_gemini_tts`、`p5_s5a`、`bedrock::transcription::transcription_bound_refuses_a_model_without_a_per_second_price`、`nvidia_riva`、`p5_e1::a_documented_cap_still_needs_a_price_for_the_model` | 已实现，待编译验证 |
+| §8.18.10 E-T14b-1 作废：向量库搜索缺价在任何作用域拒绝 | unpriced-admission lane G1：`resources::vector_store_api` 的 `price_missing` 由准入拒绝；测试 `app::resources::vector_stores::an_unpriced_vector_store_search_is_refused_under_no_soft_or_hard_budget` | 已实现，待编译验证 |
+| §8.18.5.3 实时窗口：网关自计计价表报 `messages_not_capped`（只在硬预算拒绝），真正缺价在任何作用域拒绝 | unpriced-admission lane G1：`domain::session::turn_bound::bound`；测试 `domain::session::turn_bound::turn_bound_of_a_gateway_metered_table_is_refused_for_its_uncapped_messages_under_a_hard_budget_only` | 已实现，待编译验证 |
+
+### 双向审查结论（ruling 71 补行）
+
+**核对范围**：本节三行与设计 §6.4、§8.18.10 E-T14b-1、§8.18.5.3 的 ruling 71 回写。**正向**：三个设计条目各有一行。**反向**：本节只追加 unpriced-admission lane 的实现，均可追溯到上述条目。**不匹配清单**：无。
+
+## 设计 ↔ 计划对照表补行（用户裁定 2026-12-06：ruling 72，docs-writeback lane）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §7.5.2 矩阵后 ruling 72 条目：B10 a2a↔chat 桥接删除，`Bridge::between(A2a, _)` 为 `None`，`select_target` 对 a2a 源只在 deployment 原生支持 a2a 时返回 | 本计划 §7.5.2 矩阵可达性 B10a–c 行改为"ruling 72: deleted"；删除提交 7380fa29aa0（`crates/app/src/bridge/b10.rs` 及全部调用方） | 已删除 |
+| §7.5.2 末段"共 15 个桥接器"与 §7.5.3 B10 条目（已删除，无有损字段表） | 同上；ADR-024 l.7、13、15、38 补 ruling 72 指引 | 已回写 |
+| §11 桥接矩阵验收行"15 个桥接器的有损字段表" | 不在本计划内新增任务：B1 至 B9 的录制用例沿用 Task 40 与 bridges-wiring 各行；B10 无用例可写 | 不在计划内（已删除，无验收对象） |
+| §8.23.7.1 文本契约：a2a→chat 的唯一实现 | 不在计划内：归 P9（`AgentCaller` 与以模型组为后端的 agent） | 不在计划内 |
+
+### 双向审查结论（ruling 72 补行）
+
+**核对范围**：设计 §7.5.2 矩阵后 ruling 72 条目与末段桥接器计数、§7.5.3 B10 条目、§11 桥接矩阵验收行、§8.23.7.1 首段的 ruling 72 引用；本计划 §7.5.2 矩阵可达性 B10a–c 行。
+
+**正向**：ruling 72 的删除、计数与验收口径各有一行；a2a→chat 的实现写明归 P9。**反向**：本节无新增任务，只关闭原"DESIGN-GAP 待用户裁定"的 B10a–c 行，无超范围项。**不匹配清单**：无。测试文件 `suite/app/bridge/b7_b10.rs`、`recorded_b6_b10.rs` 的改名（只含 B6、B7 用例）由 price-missing-ssot lane 在其分支完成（`b7_b9.rs`、`recorded_b6_b9.rs`），本 lane 不改测试。
+
+## 设计 ↔ 计划对照表（ruling 118 补行，2026-12-06，lane price-first-bounds，复审 I1）
+
+| 设计条目 | 计划任务 / 实现 | 状态 |
+|---|---|---|
+| §6.4 ruling 118 条目：domain 唯一助手 `require_prices` 与 `BilledUnits`（`price_upper_bound` 旁），每单位 1 的探针沿同一查价路径 | `crates/domain/src/cost/bound.rs`；测试 `suite/domain/bound.rs` 的 `require_prices_*`、`an_entry_without_an_output_rate_is_refused_for_its_price_where_the_quantity_is_unknown`、`every_billed_unit_is_refused_as_price_missing_against_an_entry_with_no_price` | 已实现 |
+| §6.4 ruling 118：图片 `Auto` 档位无在线图片单价改报 `price_missing`（原 `no_image_tier`） | `image_service_unit`；`image_tier_exact_and_undeclared` 改断言 | 已实现 |
+| §6.4 ruling 118：spec 引擎 token 路径与服务路径（条目在 `no_evidence`、`protocol_not_served` 之前，服务单位价在数量之前） | `infra-providers-core/src/bound.rs`（`service_billed`、`media_units`）；`service_without_evidence_is_unboundable_under_hard_budget` 改为先断言缺价 | 已实现 |
+| §6.4 ruling 118：bedrock（chat/messages、media、responses）、decider、polly、textract、sagemaker_chat | `infra-providers-aws/src/{bound,decider,polly,textract,sagemaker_chat}.rs`；`an_unpriced_model_is_refused_for_its_price_before_the_body_it_does_not_serve`、`polly_and_textract_refuse_an_unpriced_model_for_its_price_before_an_unserved_body`、`an_unpriced_endpoint_is_refused_for_its_price_before_a_body_it_does_not_serve` | 已实现 |
+| §6.4 ruling 118：azure_ai 文档智能 | `infra-providers-azure-ai/src/doc_intelligence.rs` | 已实现 |
+| §6.4 ruling 118：google native/gemini/vertex token 与 media、interactions、gemini 转写 | `infra-providers-google/src/{lib,native,interactions,gemini_transcription}.rs`；`an_interaction_on_an_unpriced_model_is_refused_for_its_price_before_an_agent_or_a_tool`、`the_transcription_bound_is_the_input_window_and_the_output_limit_of_the_model` 补缺价断言 | 已实现 |
+| §6.4 ruling 118：anthropic、cohere chat 与 rerank、ollama、reducto、prompt 型 REST（replicate、petals、triton） | `infra-providers-anthropic/src/lib.rs`、`infra-providers-native/src/{cohere,cohere/rerank,ollama,reducto,rest}.rs`；`triton_serves_text_completion_only_and_an_unpriced_model_is_refused_for_its_price`（原名 `..._and_cannot_be_bounded`）、reducto 用例补未服务 body 断言 | 已实现 |
+| §6.4 ruling 118：openai media、riva | `infra-providers-openai/src/bound.rs`、`infra-providers-media/src/riva.rs` | 已实现 |
+| §6.4 ruling 118：app 作业上界（视频、微调的 `service_bound`；eval run、assistants run、后台 interaction 含 agent 的 `token_pricing`） | `app/src/jobs/{async_jobs,fine_tuning,video,runs}.rs` | 已实现 |
+| §6.4 ruling 118：guardrail 计费上界（`app/src/guardrails/billing.rs:160`） | 不在计划内：guardrails 文件属另一 lane（brief 禁止触碰），留给 guardrail 计量 lane（ruling 120）按同一助手落实 | 不在计划内 |
+| §6.4 ruling 118：`app/src/inference/audio.rs:381` | 不适用：`bounded_seconds` 是结算估计的数量，不是准入上界，没有软原因可掩盖缺价 | 不适用 |
+| §6.4 ruling 118：agent 平台 deployment（agent_chat、manus、a2a、microsoft_365_copilot） | 不在计划内：`agent_chat::bound`、`manus` 已先查价（`price_required`）；a2a 与 copilot 无目录条目由 agents lane 的 I2 处理 | 不在计划内 |
+
+### 双向审查结论（ruling 118 补行）
+
+**核对范围**：设计 §6.4 ruling 118 条目全文；复审 `reaudit-2026-12-06c-invariants.md` §1.1 I1 行列出的全部入口级与计量级顺序位置，及 §1.3 各族表；本 lane 改动的全部上界函数。
+
+**正向**：ruling 118 的助手、图片档位、spec 引擎、各 provider 族与 app 作业上界各有一行；guardrails 与 agent 平台写明归属与原因。**反向**：每处代码改动都能追溯到 §6.4 ruling 118 条目，无超范围项。**不匹配清单**：guardrails `billing.rs:160` 未改（lane 范围），已列为不在计划内。

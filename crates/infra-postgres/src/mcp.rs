@@ -15,7 +15,7 @@ use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::filter::ServerFilter;
 use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef, TriState};
 use litellm_domain::mcp::pin::{PinnedCatalog, ToolDef};
-use litellm_domain::mcp::price::{PriceKey, ToolPrice};
+use litellm_domain::mcp::price::{DEFAULT_PRICE_TOOL, PriceKey, ToolPrice};
 use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, UpstreamTransport,
     Visibility,
@@ -109,6 +109,7 @@ struct ServerRecord {
     sampling_default_model_group_id: Option<Uuid>,
     retry_read_only: bool,
     version: i64,
+    default_price: Option<rust_decimal::Decimal>,
 }
 
 fn parse_name<T: std::str::FromStr>(
@@ -196,6 +197,12 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
         }),
         _ => None,
     };
+    let default_price = r.default_price.map(Money::new);
+    if default_price.is_none() {
+        // A server stored before every server had to state its default price (ruling 108): each
+        // read says so; a call of a tool without its own price row is refused with price_missing.
+        tracing::warn!(server = %r.id, "mcp_server_price_unstated");
+    }
     Ok(McpServerRow {
         id: McpServerId::new(from_uuid(r.id)),
         def: McpServerDef {
@@ -253,6 +260,7 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
             retry_read_only: r.retry_read_only,
         },
         version: unsigned("mcp_servers", r.id, r.version)?,
+        default_price,
     })
 }
 
@@ -309,7 +317,9 @@ async fn fetch_servers(
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
                 disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,
-                allow_elicitation, sampling_default_model_group_id, retry_read_only, version
+                allow_elicitation, sampling_default_model_group_id, retry_read_only, version,
+                (SELECT p.unit_price FROM mcp_tool_prices p
+                  WHERE p.server_id = mcp_servers.id AND p.tool_name = '*') AS default_price
            FROM mcp_servers
           WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2))
           ORDER BY id",
@@ -772,15 +782,20 @@ impl McpRepo {
         }
     }
 
-    /// Inserts a server and bumps the revision of its owner scope in the same transaction.
+    /// Inserts a server with its default per-call price (its `*` price row, ruling 108) and bumps
+    /// the revision of its owner scope in the same transaction.
     pub async fn insert_server(
         &self,
         id: McpServerId,
         def: &McpServerDef,
+        default_price: Money,
         created_by: Option<UserId>,
     ) -> Result<(), McpRepoError> {
         let mut tx = self.pool.begin().await.map_err(repo_db)?;
         insert_row(&mut tx, id, def, created_by).await?;
+        crate::mcp_catalog::put_price_row(&mut tx, id, DEFAULT_PRICE_TOOL, default_price)
+            .await
+            .map_err(repo_db)?;
         revision::bump(&mut tx, &scope_of(def.owner_org)).await?;
         tx.commit().await.map_err(repo_db)?;
         Ok(())
@@ -1025,8 +1040,8 @@ impl McpPermissionRepo for McpRepo {
     }
 }
 
-/// The usage events of unpriced tool calls, written on the request path through the admission
-/// pool.
+/// The usage events of free tool calls (their price an explicit 0.0, §8.10.16), written on the
+/// request path through the admission pool.
 #[derive(Debug, Clone)]
 pub struct McpUsageOutbox {
     pool: PgPool,
@@ -1043,7 +1058,7 @@ impl McpUsageOutbox {
 impl ToolUsageEmitter for McpUsageOutbox {
     async fn emit(&self, event: &UsageEvent) -> Result<(), ToolUsageError> {
         if event.cost != Money::ZERO || !matches!(event.resource, ResourceRef::McpTool(_)) {
-            return Err(ToolUsageError::NotAnUnpricedToolEvent);
+            return Err(ToolUsageError::NotAFreeToolEvent);
         }
         let metadata =
             serde_json::to_value(event).map_err(|e| ToolUsageError::Db(e.to_string()))?;
@@ -1083,7 +1098,9 @@ pub(crate) async fn fetch_server(
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
                 disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,
-                allow_elicitation, sampling_default_model_group_id, retry_read_only, version
+                allow_elicitation, sampling_default_model_group_id, retry_read_only, version,
+                (SELECT p.unit_price FROM mcp_tool_prices p
+                  WHERE p.server_id = mcp_servers.id AND p.tool_name = '*') AS default_price
            FROM mcp_servers
           WHERE deleted_at IS NULL AND id = $1",
         to_uuid(id.ulid())
@@ -1115,11 +1132,54 @@ pub(crate) async fn fetch_scope_servers(
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
                 disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,
-                allow_elicitation, sampling_default_model_group_id, retry_read_only, version
+                allow_elicitation, sampling_default_model_group_id, retry_read_only, version,
+                (SELECT p.unit_price FROM mcp_tool_prices p
+                  WHERE p.server_id = mcp_servers.id AND p.tool_name = '*') AS default_price
            FROM mcp_servers
           WHERE deleted_at IS NULL AND owner_org IS NOT DISTINCT FROM $1
           ORDER BY name, id",
         owner.map(|org| to_uuid(org.ulid()))
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(snapshot_db)?;
+    rows.into_iter().map(server_row).collect()
+}
+
+/// The live servers of an administrator's visible scope, whatever their approval status: every
+/// server for `all` (a platform reader, ruling 81), the servers of `orgs` otherwise; `narrow`
+/// keeps one organization's. Same decoding rule as [`fetch_scope_servers`].
+pub(crate) async fn fetch_visible_servers(
+    conn: &mut PgConnection,
+    all: bool,
+    orgs: &[Uuid],
+    narrow: Option<OrgId>,
+) -> Result<Vec<McpServerRow>, SnapshotError> {
+    let rows = sqlx::query_as!(
+        ServerRecord,
+        "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
+                stdio_spec_id, openapi_spec_id, auth, credential_id, variables,
+                variables_credential_id,
+                (SELECT c.client_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)
+                    AS linked_client_id,
+                (SELECT c.token_endpoint_auth_method FROM mcp_oauth_clients c
+                  WHERE c.id = oauth_client_id) AS linked_client_method,
+                (SELECT c.credential_id FROM mcp_oauth_clients c WHERE c.id = oauth_client_id)
+                    AS linked_client_credential_id,
+                allow_caller_credential_override, static_headers, forward_headers,
+                visibility, network_exposure, approval_status, allowed_tools,
+                disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
+                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, allow_sampling,
+                allow_elicitation, sampling_default_model_group_id, retry_read_only, version,
+                (SELECT p.unit_price FROM mcp_tool_prices p
+                  WHERE p.server_id = mcp_servers.id AND p.tool_name = '*') AS default_price
+           FROM mcp_servers
+          WHERE deleted_at IS NULL AND ($1 OR owner_org = ANY($2))
+            AND ($3::uuid IS NULL OR owner_org = $3)
+          ORDER BY name, id",
+        all,
+        orgs,
+        narrow.map(|org| to_uuid(org.ulid()))
     )
     .fetch_all(conn)
     .await

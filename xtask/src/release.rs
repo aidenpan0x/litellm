@@ -14,6 +14,7 @@ use crate::parity::cli::{
 use crate::parity::gate::{ParityFinding, ParityRule, Profile, RunArtifact, passed_in};
 use crate::parity::ledger::{Waiver, load_approvers, load_waivers};
 use crate::parity::results::{Run, SkipRow, TestOutcome, load as load_run};
+use crate::release_check::{ClientMajor, api_path_major, check_client_major};
 use crate::repo::{git_text, source_tip, tip_valid};
 use crate::strict_scan::scan as strict_scan;
 
@@ -236,7 +237,9 @@ pub struct Report {
     pub cutover: Option<Cutover>,
 }
 
-/// The ten cutover conditions of the go-live checklist, computed from one `release-gate` run.
+/// The nine cutover conditions of the go-live checklist, computed from one `release-gate` run. The
+/// Python cleanup attestation is not one of them: it is a post-cutover fact, checked by
+/// `post_cutover_check` after T-0 (design section 13, ruling 90).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cutover {
     pub gates_green: bool,
@@ -248,7 +251,6 @@ pub struct Cutover {
     pub live_debts_cleared: bool,
     pub python_free_path: bool,
     pub version_ga: bool,
-    pub cleanup_attested: bool,
 }
 
 const GATE_STAGES: [Stage; 5] = [
@@ -264,12 +266,7 @@ fn stage_ok(stages: &[StageResult], stage: Stage) -> bool {
 }
 
 /// A stage that did not run counts as not ok.
-pub fn cutover(
-    stages: &[StageResult],
-    open_rows: &[String],
-    version_ga: bool,
-    cleanup_attested: bool,
-) -> Cutover {
+pub fn cutover(stages: &[StageResult], open_rows: &[String], version_ga: bool) -> Cutover {
     Cutover {
         gates_green: GATE_STAGES.iter().all(|stage| stage_ok(stages, *stage)),
         no_open_rows: open_rows.is_empty() && stage_ok(stages, Stage::Parity),
@@ -281,12 +278,11 @@ pub fn cutover(
         python_free_path: stage_ok(stages, Stage::Preconditions)
             && stage_ok(stages, Stage::ImageScan),
         version_ga,
-        cleanup_attested,
     }
 }
 
 impl Cutover {
-    pub fn items(&self) -> [(&'static str, bool); 10] {
+    pub fn items(&self) -> [(&'static str, bool); 9] {
         [
             ("gates_green", self.gates_green),
             ("no_open_rows", self.no_open_rows),
@@ -297,7 +293,6 @@ impl Cutover {
             ("live_debts_cleared", self.live_debts_cleared),
             ("python_free_path", self.python_free_path),
             ("version_ga", self.version_ga),
-            ("cleanup_attested", self.cleanup_attested),
         ]
     }
 
@@ -314,19 +309,41 @@ impl Cutover {
     }
 }
 
-/// Whether `[workspace.package] version` of the root manifest is at least 1.0.0 (client, CLI and
-/// server are versioned together at GA).
-pub fn workspace_version_is_ga(cargo_toml: &str) -> Result<bool, XtaskError> {
+/// `[workspace.package] version` of the root manifest, which `litellm-client` takes as its own.
+fn workspace_version(cargo_toml: &str) -> Result<String, XtaskError> {
     let manifest: toml::Value = toml::from_str(cargo_toml)
         .map_err(|err| XtaskError::Parity(format!("root manifest: {err}")))?;
-    let version = manifest
+    manifest
         .get("workspace")
         .and_then(|w| w.get("package"))
         .and_then(|p| p.get("version"))
         .and_then(toml::Value::as_str)
+        .map(str::to_owned)
         .ok_or_else(|| {
             XtaskError::Parity("root manifest has no workspace.package.version".to_owned())
-        })?;
+        })
+}
+
+/// Ruling 138 (plan P12 Task 39b, P11 OD-12): a cutover needs a GA client whose major equals the
+/// `/admin/v<N>` major of the exported admin API. A `0.y.z` client, which `release-check` lets
+/// pass with a note, is refused here, and so is a client at another major.
+fn client_follows_admin_api(root: &Path) -> Result<(), XtaskError> {
+    let version = workspace_version(&std::fs::read_to_string(root.join("Cargo.toml"))?)?;
+    let api = api_path_major(&std::fs::read_to_string(
+        root.join(crate::openapi_client::DEFAULT_SPEC),
+    )?)?;
+    match check_client_major(&version, api)? {
+        ClientMajor::Agrees => Ok(()),
+        ClientMajor::PreRelease => Err(XtaskError::Parity(format!(
+            "litellm-client {version} is a 0.y.z pre-release; the cutover needs 1.0.0 or later at API v{api}"
+        ))),
+    }
+}
+
+/// Whether `[workspace.package] version` of the root manifest is at least 1.0.0 (client, CLI and
+/// server are versioned together at GA).
+pub fn workspace_version_is_ga(cargo_toml: &str) -> Result<bool, XtaskError> {
+    let version = workspace_version(cargo_toml)?;
     let major = version
         .split('.')
         .next()
@@ -408,7 +425,7 @@ pub fn check_cleanup_attestation(text: &str) -> Result<(), XtaskError> {
     }
 }
 
-fn cutover_inputs(ctx: &Context) -> (bool, bool, Vec<String>) {
+fn cutover_inputs(ctx: &Context) -> (bool, Vec<String>) {
     let mut problems = Vec::new();
     let version_ga = std::fs::read_to_string(ctx.root.join(ROOT_MANIFEST))
         .map_err(XtaskError::from)
@@ -417,13 +434,16 @@ fn cutover_inputs(ctx: &Context) -> (bool, bool, Vec<String>) {
             problems.push(err.to_string());
             false
         });
-    let cleanup = std::fs::read_to_string(ctx.root.join(CLEANUP_ATTESTATION_PATH))
-        .map_err(XtaskError::from)
-        .and_then(|text| check_cleanup_attestation(&text));
-    if let Err(err) = &cleanup {
-        problems.push(err.to_string());
-    }
-    (version_ga, cleanup.is_ok(), problems)
+    (version_ga, problems)
+}
+
+/// The post-cutover check, run after T-0 (design section 13 "cleanup", ruling 90): the cleanup
+/// attestation under `root` must be complete before the launch is closed. It is not a cutover
+/// condition, because the attestation can only be written once the Python instances are gone.
+pub fn post_cutover_check(root: &Path) -> Result<(), XtaskError> {
+    check_cleanup_attestation(&std::fs::read_to_string(
+        root.join(CLEANUP_ATTESTATION_PATH),
+    )?)
 }
 
 fn profile_name(profile: Profile) -> &'static str {
@@ -613,6 +633,10 @@ pub fn preconditions(ctx: &Context) -> StageResult {
         if dirty && ctx.profile == Profile::Cutover {
             return Err(XtaskError::Parity("the working tree is dirty".to_owned()));
         }
+        // Before the host tool checks, so a pre-release or mismatched client is named on any host.
+        if ctx.profile == Profile::Cutover {
+            client_follows_admin_api(&ctx.root)?;
+        }
         remove_stale_skipped(&ctx.root)?;
         for (program, args) in [
             ("cargo", ["llvm-cov", "--version"]),
@@ -690,26 +714,130 @@ fn capture(mut command: Command, target: &Path) -> Result<bool, XtaskError> {
     Ok(out.status.success())
 }
 
+/// The environment `cargo llvm-cov show-env` prints: under it a plain `cargo build` or `cargo test`
+/// compiles the workspace crates instrumented into the ordinary target directory, and
+/// `cargo llvm-cov report` reads the profiles those executables write.
+pub type CoverageEnv = Vec<(String, String)>;
+
+pub fn coverage_env(root: &Path) -> Result<CoverageEnv, XtaskError> {
+    let out = Command::new("cargo")
+        .args(["llvm-cov", "show-env"])
+        .current_dir(root)
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !out.status.success() {
+        return Err(XtaskError::Release(format!(
+            "`cargo llvm-cov show-env` exited with {}",
+            out.status
+        )));
+    }
+    parse_show_env(&String::from_utf8(out.stdout)?)
+}
+
+/// Parses the `KEY=VALUE` lines of `cargo llvm-cov show-env`, whose values are POSIX shell words:
+/// bare, `'...'` quoted, or `\`-escaped characters, possibly concatenated.
+pub fn parse_show_env(text: &str) -> Result<CoverageEnv, XtaskError> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let malformed = || XtaskError::Release(format!("unreadable show-env line `{line}`"));
+            let (key, raw) = line.split_once('=').ok_or_else(malformed)?;
+            if key.is_empty() || key.contains(char::is_whitespace) {
+                return Err(malformed());
+            }
+            Ok((key.to_owned(), shell_unquote(raw).ok_or_else(malformed)?))
+        })
+        .collect()
+}
+
+fn shell_unquote(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    inner => out.push(inner),
+                }
+            },
+            '\\' => out.push(chars.next()?),
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+/// `profile.release` strips symbols; the instrumented build keeps them so the coverage report reads
+/// the objects as built.
+const UNSTRIPPED: [&str; 2] = ["--config", "profile.release.strip=false"];
+
+/// The commands of the strict run, all under the coverage environment: the stale profiles and
+/// workspace artifacts are removed, every workspace bin is built instrumented (the suite spawns
+/// `litellm-server`, `litellm`, `litellm-pdf-worker`, the sandbox runner and `xtask` from next to
+/// its own executable, and `cargo test` alone builds only the test package's bins), then the suite
+/// is listed and run once in the same target directory.
+pub struct StrictRunCommands {
+    pub clean: Command,
+    pub bins: Command,
+    pub list: Command,
+    pub run: Command,
+}
+
+fn covered_cargo(root: &Path, env: &[(String, String)], args: &[&str]) -> Command {
+    let mut command = child_command("cargo", args, root);
+    command.envs(env.iter().map(|(key, value)| (key, value)));
+    command
+}
+
+pub fn strict_run_commands(root: &Path, env: &[(String, String)]) -> StrictRunCommands {
+    let test: Vec<&str> = ["test", "--release", "--test", "test_suite"]
+        .into_iter()
+        .chain(UNSTRIPPED)
+        .collect();
+    let list: Vec<&str> = test.iter().copied().chain(["--", "--list"]).collect();
+    let bins: Vec<&str> = ["build", "--release", "--workspace", "--bins"]
+        .into_iter()
+        .chain(UNSTRIPPED)
+        .collect();
+    StrictRunCommands {
+        clean: covered_cargo(root, env, &["llvm-cov", "clean", "--workspace"]),
+        bins: covered_cargo(root, env, &bins),
+        list: covered_cargo(root, env, &list),
+        run: covered_cargo(root, env, &test),
+    }
+}
+
+/// The JSON summary of the profiles the strict run wrote, read under the same coverage environment.
+pub fn coverage_report_command(root: &Path, env: &[(String, String)]) -> Command {
+    covered_cargo(
+        root,
+        env,
+        &[
+            "llvm-cov",
+            "report",
+            "--release",
+            "--json",
+            "--summary-only",
+        ],
+    )
+}
+
 pub fn strict_run_stage(ctx: &Context, run_dir: &Path) -> StageResult {
     let outcome = (|| -> Result<(bool, Run), XtaskError> {
         std::fs::create_dir_all(run_dir)?;
-        let base = [
-            "llvm-cov",
-            "--no-report",
-            "--release",
-            "--test",
-            "test_suite",
-            "--",
-        ];
-        let list_args: Vec<&str> = base.iter().copied().chain(["--list"]).collect();
-        capture(
-            child_command("cargo", &list_args, &ctx.root),
-            &run_dir.join("list.txt"),
-        )?;
-        let ran = capture(
-            child_command("cargo", &base, &ctx.root),
-            &run_dir.join("run.txt"),
-        )?;
+        let commands = strict_run_commands(&ctx.root, &coverage_env(&ctx.root)?);
+        for (stage_step, command) in [("clean", commands.clean), ("bins", commands.bins)] {
+            let outcome = run_checked(Stage::StrictRun, command);
+            if !outcome.ok {
+                return Err(XtaskError::Release(format!(
+                    "{stage_step}: {}",
+                    outcome.detail
+                )));
+            }
+        }
+        capture(commands.list, &run_dir.join("list.txt"))?;
+        let ran = capture(commands.run, &run_dir.join("run.txt"))?;
         let skipped = ctx.root.join(STALE_SKIPPED_PATH);
         let skipped_target = run_dir.join(SKIPPED_FILE);
         if skipped.exists() {
@@ -741,11 +869,7 @@ pub fn coverage_stage(ctx: &Context) -> StageResult {
     let outcome = (|| -> Result<bool, XtaskError> {
         std::fs::create_dir_all(&ctx.out)?;
         capture(
-            child_command(
-                "cargo",
-                &["llvm-cov", "report", "--json", "--summary-only"],
-                &ctx.root,
-            ),
+            coverage_report_command(&ctx.root, &coverage_env(&ctx.root)?),
             &summary,
         )
     })();
@@ -849,6 +973,13 @@ pub fn bench_verdicts_stage(ctx: &Context, head: &str) -> StageResult {
             return Err(XtaskError::Bench(
                 "the verdict has no attestation".to_owned(),
             ));
+        }
+        let gate_set = verdict.gate_set_problems();
+        if !gate_set.is_empty() {
+            return Err(XtaskError::Bench(format!(
+                "the verdict is not complete: {}",
+                gate_set.join(", ")
+            )));
         }
         if !verdict.all_pass() {
             return Err(XtaskError::Bench("not every gate passed".to_owned()));
@@ -967,6 +1098,43 @@ pub fn live_debts_findings(
         .collect()
 }
 
+/// The start of every `skipped.tsv` reason that names a missing recorded sample: a replay cell of the
+/// adr_010 gate (`fixtures/replay/`), which is recorded, not a live debt.
+pub const REPLAY_SAMPLE_REASON_PREFIX: &str = "missing: recorded sample";
+
+/// Skip rows the live debts cannot account for, in every run and in every profile (they block in rc
+/// too: a skip id that is not the libtest id would let the debt count as paid). A row whose id is not
+/// in the run's test list was written under a hand-typed id that differs from the test path; a row of
+/// a live dependency (not the opportunistic reason, not a replay sample) whose id names no debt is a
+/// live case missing from `live_debts.toml`.
+pub fn live_skip_findings(debts: &[LiveDebt], runs: &[RunArtifact]) -> Vec<ParityFinding> {
+    let finding = |detail: String| ParityFinding {
+        rule: ParityRule::R5Orphan,
+        row: None,
+        detail,
+        blocking: true,
+    };
+    runs.iter()
+        .flat_map(|run| run.run.skipped.iter().map(move |skip| (run, skip)))
+        .filter_map(|(run, skip)| {
+            if !run.run.listed.contains(&skip.test) {
+                return Some(finding(format!(
+                    "skip row `{}` names no test of the run's test list: the skip id is not the libtest id",
+                    skip.test
+                )));
+            }
+            let live = skip.reason != OPPORTUNISTIC_REASON
+                && !skip.reason.starts_with(REPLAY_SAMPLE_REASON_PREFIX);
+            (live && !debts.iter().any(|debt| debt.test == skip.test)).then(|| {
+                finding(format!(
+                    "live skip `{}` ({}) matches no debt in {LIVE_DEBTS_PATH}",
+                    skip.test, skip.reason
+                ))
+            })
+        })
+        .collect()
+}
+
 pub fn load_live_debts(root: &Path) -> Result<Vec<LiveDebt>, XtaskError> {
     parse_live_debts(&std::fs::read_to_string(root.join(LIVE_DEBTS_PATH))?)
 }
@@ -978,7 +1146,7 @@ pub fn live_debts_stage(
     started_at: Timestamp,
     head: &str,
 ) -> StageResult {
-    let outcome = (|| -> Result<(usize, Vec<ParityFinding>), XtaskError> {
+    let outcome = (|| -> Result<(usize, Vec<ParityFinding>, Vec<ParityFinding>), XtaskError> {
         let debts = load_live_debts(&ctx.root)?;
         let approvers = load_approvers(&ctx.root.join(APPROVERS_PATH), false)?;
         let waivers = load_waivers(&ctx.root.join(WAIVERS_PATH), &approvers)?;
@@ -988,14 +1156,19 @@ pub fn live_debts_stage(
             .map(|dir| load_run_artifact(&ctx.root, dir, head))
             .collect::<Result<Vec<_>, _>>()?;
         runs.push(current_run_artifact(ctx, run_dir, started_at, head)?);
-        let findings = live_debts_findings(&debts, &runs, &waivers, ctx.profile);
-        Ok((debts.len(), findings))
+        let unpaid = live_debts_findings(&debts, &runs, &waivers, ctx.profile);
+        let skips = live_skip_findings(&debts, &runs);
+        Ok((debts.len(), unpaid, skips))
     })();
     match outcome {
-        Ok((total, findings)) => result(
+        Ok((total, unpaid, skips)) => result(
             Stage::LiveDebts,
-            !findings.iter().any(|finding| finding.blocking),
-            format!("{total} debts, {} unpaid", findings.len()),
+            !unpaid.iter().chain(&skips).any(|finding| finding.blocking),
+            format!(
+                "{total} debts, {} unpaid, {} unaccounted skips",
+                unpaid.len(),
+                skips.len()
+            ),
         ),
         Err(err) => result(Stage::LiveDebts, false, err.to_string()),
     }
@@ -1258,9 +1431,9 @@ pub fn run_gate(ctx: &Context) -> Result<Vec<StageResult>, XtaskError> {
                         .then(|| run_dir.join(SKIPPED_FILE))
                         .as_deref(),
                 )?;
-                let (version_ga, attested, problems) = cutover_inputs(ctx);
+                let (version_ga, problems) = cutover_inputs(ctx);
                 let state = (ctx.profile == Profile::Cutover)
-                    .then(|| cutover(&stages, &open_rows, version_ga, attested));
+                    .then(|| cutover(&stages, &open_rows, version_ga));
                 let report = assemble_report(
                     ctx,
                     started_at,

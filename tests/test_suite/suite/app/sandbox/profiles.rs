@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use litellm_app::UlidGen;
+use litellm_app::sandbox::session::DEFAULT_SESSION_TTL;
 use litellm_app::sandbox::{
     CreateTool, DeriveProfile, Grantee, RegisterProfile, SandboxError, SandboxProfileService,
 };
@@ -13,7 +14,8 @@ use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{OrgId, SandboxProfileId, UserId};
 use litellm_domain::sandbox::harness::Harness;
 use litellm_domain::sandbox::profile::{
-    Backend, DeriveError, DeriveRequest, EgressPolicy, ImageDigest, SandboxPrice, SandboxProfile,
+    Backend, DeriveError, DeriveRequest, EgressPolicy, ImageDigest, ProfileInvalid, SandboxPrice,
+    SandboxProfile,
 };
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
@@ -72,7 +74,11 @@ async fn env(case: &str) -> Env {
     .unwrap();
     let a = TenantFixture::insert_org_team_key(&pool).await.unwrap();
     let b = TenantFixture::insert_org_team_key(&pool).await.unwrap();
-    let svc = SandboxProfileService::new(PgSandboxProfileRepo::new(&pools), UlidGen);
+    let svc = SandboxProfileService::new(
+        PgSandboxProfileRepo::new(&pools),
+        UlidGen,
+        DEFAULT_SESSION_TTL,
+    );
     let platform = actor(
         a.user,
         RoleGrant {
@@ -191,9 +197,25 @@ fn base() -> SandboxProfile {
         egress: EgressPolicy::DenyAllExceptGateway,
         allowed_harnesses: BTreeSet::from([Harness::ClaudeCode, Harness::Codex]),
         price: SandboxPrice {
-            per_second: Some(dec("0.001")),
-            per_session: Some(dec("0.5")),
+            per_second: dec("0.001"),
+            per_session: dec("0.5"),
         },
+    }
+}
+
+/// A derive request that keeps every setting of the parent `base()` and restates its price.
+fn keep() -> DeriveRequest {
+    DeriveRequest {
+        image: None,
+        cpu: None,
+        memory_mib: None,
+        disk_mib: None,
+        pids: None,
+        max_session_seconds: None,
+        max_turn_seconds: None,
+        egress: None,
+        allowed_harnesses: None,
+        price: base().price,
     }
 }
 
@@ -201,6 +223,60 @@ fn entry_in(content: &Value, id: SandboxProfileId) -> Option<Value> {
     content["model_price_overrides"]
         .get(format!("sandbox_profile/{id}"))
         .cloned()
+}
+
+#[tokio::test]
+async fn sandbox_profile_max_session_seconds_above_the_session_ttl_is_refused() {
+    bounded(async {
+        let env = env("sandbox_profile_session_ttl").await;
+        let parent = env.global("roomy").await;
+        env.grant_to_a(parent).await;
+        let short = SandboxProfileService::new(
+            PgSandboxProfileRepo::new(&env.pools),
+            UlidGen,
+            Duration::from_secs(7199),
+        );
+        let refused = SandboxError::InvalidProfile(ProfileInvalid::SessionLongerThanTtl {
+            ttl_secs: 7199,
+        });
+        let request = |name: &str, profile: SandboxProfile| RegisterProfile {
+            owner_org: None,
+            name: name.to_owned(),
+            profile,
+        };
+
+        assert_eq!(
+            short
+                .register(&env.platform, request("long", base()))
+                .await
+                .unwrap_err(),
+            refused
+        );
+        let derived = short
+            .derive(
+                &env.admin_a,
+                DeriveProfile {
+                    owner_org: env.org_a(),
+                    parent,
+                    name: "kept".to_owned(),
+                    request: keep(),
+                },
+            )
+            .await;
+        assert_eq!(derived.unwrap_err(), refused);
+        let mut fits = base();
+        fits.max_session_seconds = 7199;
+        let stored = short
+            .register(&env.platform, request("fits", fits))
+            .await
+            .unwrap();
+        let updated = short
+            .update(&env.platform, stored.id, stored.version, base())
+            .await;
+        assert_eq!(updated.unwrap_err(), refused);
+        env.close().await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -263,9 +339,7 @@ async fn global_profile_is_usable_by_an_org_only_with_a_grant() {
         );
         assert!(env.svc.list(&env.admin_a).await.unwrap().is_empty());
         assert_eq!(
-            env.derive(id, "mine", DeriveRequest::default())
-                .await
-                .unwrap_err(),
+            env.derive(id, "mine", keep()).await.unwrap_err(),
             SandboxError::NotFound
         );
         assert_eq!(
@@ -318,6 +392,84 @@ async fn global_profile_is_usable_by_an_org_only_with_a_grant() {
 }
 
 #[tokio::test]
+async fn another_orgs_profile_is_absent_from_the_list_and_404_on_get() {
+    bounded(async {
+        let env = env("sandbox_profile_other_org").await;
+        let parent = env.global("shared").await;
+        env.grant_to_a(parent).await;
+        let mine = env.derive(parent, "mine", keep()).await.unwrap();
+        let listed = |profiles: Vec<litellm_ports::platform::StoredSandboxProfile>| {
+            profiles
+                .into_iter()
+                .map(|profile| profile.id)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            listed(env.svc.list(&env.admin_a).await.unwrap()),
+            BTreeSet::from([parent, mine])
+        );
+        assert!(
+            env.svc.list(&env.admin_b).await.unwrap().is_empty(),
+            "org B lists neither org A's profile nor a global profile not granted to it"
+        );
+        for id in [parent, mine] {
+            assert_eq!(
+                env.svc.get(&env.admin_b, id).await.unwrap_err(),
+                SandboxError::NotFound
+            );
+        }
+        assert_eq!(
+            listed(env.svc.list(&env.platform).await.unwrap()),
+            BTreeSet::from([parent, mine])
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_org_admin_who_is_also_a_team_admin_elsewhere_lists_the_profiles_it_can_get() {
+    bounded(async {
+        let env = env("sandbox_profile_mixed_scope").await;
+        let parent = env.global("shared").await;
+        env.grant_to_a(parent).await;
+        let mine = env.derive(parent, "mine", keep()).await.unwrap();
+        let mixed = Actor {
+            subject: Subject {
+                caller: Caller::Session {
+                    user: UserId::new(env.a.user),
+                },
+                grants: vec![
+                    RoleGrant {
+                        role: Role::OrgAdmin,
+                        scope: RoleScope::Org(env.org_a()),
+                    },
+                    RoleGrant {
+                        role: Role::TeamAdmin,
+                        scope: RoleScope::Team(litellm_domain::ids::TeamId::new(env.b.team)),
+                    },
+                ],
+            },
+            audit_id: "mixed".to_owned(),
+        };
+        let listed: BTreeSet<_> = env
+            .svc
+            .list(&mixed)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|profile| profile.id)
+            .collect();
+        assert_eq!(listed, BTreeSet::from([parent, mine]), "ruling 139: the union reach");
+        for id in [parent, mine] {
+            assert_eq!(env.svc.get(&mixed, id).await.unwrap().id, id);
+        }
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_derived_profile_tightens_and_keeps_tightening_when_the_parent_changes() {
     bounded(async {
         let env = env("sandbox_derive_service").await;
@@ -329,7 +481,7 @@ async fn a_derived_profile_tightens_and_keeps_tightening_when_the_parent_changes
                 "loose",
                 DeriveRequest {
                     cpu: Some(dec("8")),
-                    ..DeriveRequest::default()
+                    ..keep()
                 },
             )
             .await;
@@ -344,7 +496,7 @@ async fn a_derived_profile_tightens_and_keeps_tightening_when_the_parent_changes
                 DeriveRequest {
                     cpu: Some(dec("2")),
                     allowed_harnesses: Some(BTreeSet::from([Harness::Codex])),
-                    ..DeriveRequest::default()
+                    ..keep()
                 },
             )
             .await
@@ -354,9 +506,7 @@ async fn a_derived_profile_tightens_and_keeps_tightening_when_the_parent_changes
         assert_eq!(stored.owner_org, Some(env.org_a()));
         assert_eq!(stored.profile.image, base().image);
         assert_eq!(
-            env.derive(parent, "child", DeriveRequest::default())
-                .await
-                .unwrap_err(),
+            env.derive(parent, "child", keep()).await.unwrap_err(),
             SandboxError::Duplicate
         );
 
@@ -449,7 +599,7 @@ async fn price_change_publishes_a_new_override_revision_in_the_same_transaction(
 
         let current = env.svc.get(&env.platform, id).await.unwrap();
         let mut dearer = current.profile.clone();
-        dearer.price.per_second = Some(dec("0.004"));
+        dearer.price.per_second = dec("0.004");
         let stale = env
             .svc
             .update(&env.platform, id, current.version + 1, dearer.clone())
@@ -505,8 +655,8 @@ async fn admitted_session_keeps_the_price_it_was_admitted_with() {
         let current = env.svc.get(&env.platform, id).await.unwrap();
         let mut dearer = current.profile.clone();
         dearer.price = SandboxPrice {
-            per_second: Some(dec("0.009")),
-            per_session: Some(dec("2")),
+            per_second: dec("0.009"),
+            per_session: dec("2"),
         };
         env.svc
             .update(&env.platform, id, current.version, dearer.clone())
@@ -532,11 +682,14 @@ async fn admitted_session_keeps_the_price_it_was_admitted_with() {
 }
 
 #[tokio::test]
-async fn unpriced_profile_is_published_at_zero_so_usage_is_metered_not_missing() {
+async fn an_explicit_zero_price_is_published_at_zero_so_usage_is_metered() {
     bounded(async {
-        let env = env("sandbox_unpriced").await;
+        let env = env("sandbox_explicit_zero").await;
         let mut free = base();
-        free.price = SandboxPrice::default();
+        free.price = SandboxPrice {
+            per_second: Decimal::ZERO,
+            per_session: Decimal::ZERO,
+        };
         let id = env
             .svc
             .register(
@@ -551,8 +704,52 @@ async fn unpriced_profile_is_published_at_zero_so_usage_is_metered_not_missing()
             .unwrap()
             .id;
         let admitted = env.svc.admit_price(id).await.unwrap();
-        assert_eq!(admitted.price.per_second, Some(Decimal::ZERO));
-        assert_eq!(admitted.price.per_session, Some(Decimal::ZERO));
+        assert_eq!(admitted.price.per_second, Decimal::ZERO);
+        assert_eq!(admitted.price.per_session, Decimal::ZERO);
+        env.close().await;
+    })
+    .await;
+}
+
+/// Ruling 121: a profile row without a price cannot be stored, so no profile is ever read as a 0
+/// it never stated; the database refuses a NULL price on insert and on update.
+#[tokio::test]
+async fn a_profile_row_without_a_price_is_refused_by_the_database() {
+    bounded(async {
+        let env = env("sandbox_price_not_null").await;
+        let id = env.global("priced").await;
+        let cleared = sqlx::query!(
+            "UPDATE sandbox_profiles SET price_per_second = NULL, price_per_session = NULL WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            cleared
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("23502"),
+            "a NULL price is a not-null violation: {cleared}"
+        );
+        let unpriced = sqlx::query!(
+            "INSERT INTO sandbox_profiles (id, name, backend, max_session_seconds, max_turn_seconds)
+             VALUES ($1, 'unpriced', 'docker', 60, 30)",
+            to_uuid(Ulid::new())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            unpriced
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("23502"),
+            "a row that states no price is a not-null violation: {unpriced}"
+        );
+        assert_eq!(env.svc.admit_price(id).await.unwrap().price, base().price);
         env.close().await;
     })
     .await;
@@ -729,10 +926,7 @@ async fn a_profile_with_derived_profiles_cannot_be_deleted_and_its_grants_go_wit
         let env = env("sandbox_delete_rules").await;
         let parent = env.global("parent").await;
         env.grant_to_a(parent).await;
-        let child = env
-            .derive(parent, "child", DeriveRequest::default())
-            .await
-            .unwrap();
+        let child = env.derive(parent, "child", keep()).await.unwrap();
         assert_eq!(
             env.svc.delete(&env.platform, parent).await.unwrap_err(),
             SandboxError::InUse
@@ -764,8 +958,8 @@ async fn a_profile_with_a_live_session_cannot_be_deleted_until_it_ended() {
         let session = to_uuid(Ulid::new());
         for (status, deletable) in [("running", false), ("terminated", true)] {
             sqlx::query!(
-                "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at)
-                 VALUES ($1, $2, $3, 'principal', 'codex', $4, 'running', now() + interval '1 hour')
+                "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at, max_session_seconds)
+                 VALUES ($1, $2, $3, 'principal', 'codex', $4, 'running', now() + interval '1 hour', 3600)
                  ON CONFLICT (id) DO UPDATE SET status = $5",
                 session,
                 to_uuid(env.a.org),
@@ -793,14 +987,8 @@ async fn a_new_parent_image_reaches_every_derived_profile_and_a_child_cannot_pic
         let env = env("sandbox_image_rotation").await;
         let parent = env.global("base").await;
         env.grant_to_a(parent).await;
-        let child = env
-            .derive(parent, "child", DeriveRequest::default())
-            .await
-            .unwrap();
-        let grandchild = env
-            .derive(child, "grandchild", DeriveRequest::default())
-            .await
-            .unwrap();
+        let child = env.derive(parent, "child", keep()).await.unwrap();
+        let grandchild = env.derive(child, "grandchild", keep()).await.unwrap();
 
         let child_now = env.svc.get(&env.platform, child).await.unwrap();
         let mut own_image = child_now.profile.clone();

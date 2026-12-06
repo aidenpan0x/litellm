@@ -10,6 +10,7 @@ use litellm_domain::ids::{McpOpenapiSpecId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::auth::ClientAuthMethod;
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::server::McpServerDef;
+use litellm_domain::money::Money;
 use litellm_util::secret::SecretValue;
 use url::Url;
 
@@ -96,6 +97,8 @@ pub struct ImportEntry {
     pub audit: AuditEntry,
     pub id: McpServerId,
     pub def: McpServerDef,
+    /// The server's default per-call price, written as its `*` price row (ruling 108).
+    pub default_price: Money,
 }
 
 /// Why an import wrote nothing: the entry at `index` failed and the transaction rolled back.
@@ -268,9 +271,12 @@ pub trait OpenApiSpecRepo: Send + Sync {
         id: McpOpenapiSpecId,
     ) -> impl Future<Output = Result<Option<StoredOpenApiSpec>, OpenApiSpecRepoError>> + Send;
 
+    /// The specs of an administrator's visible scope (`reach`, from `visible_scope`), narrowed to
+    /// the organization `org` when one is named.
     fn list(
         &self,
-        owner: Option<OrgId>,
+        reach: &crate::platform::AdminReach,
+        org: Option<OrgId>,
     ) -> impl Future<Output = Result<Vec<StoredOpenApiSpec>, OpenApiSpecRepoError>> + Send;
 
     /// Replaces the content when the stored version is `expected_version`.

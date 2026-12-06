@@ -31,6 +31,7 @@ use litellm_app::admin::exports::{SpendExportCleanup, SpendExportJob};
 use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
+use litellm_app::agents::{AgentReach, SystemTeamSealer};
 use litellm_app::alerting::{AlertSidecar, DbFailure};
 use litellm_app::auth::Authenticator;
 use litellm_app::billing::{ExpiredOpHook, RecoveryLoop};
@@ -101,13 +102,15 @@ use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_BETA_HEADERS, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
+use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig};
+use litellm_infra_cloud_auth::rds::RdsTokenIssuer;
 use litellm_infra_http::k8s::K8sObserver;
 use litellm_infra_http::ws::HttpSocketDialer;
 use litellm_infra_http::{HttpClients, SystemResolver};
 use litellm_infra_integrations_finops::spend_export::SpendExportEncoders;
 use litellm_infra_postgres::adaptive::PgAdaptiveStore;
 use litellm_infra_postgres::admin_models::PgModelAdminRepo;
-use litellm_infra_postgres::agents::PgAgentRepo;
+use litellm_infra_postgres::agents::{PgAgentGrants, PgAgentRepo};
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::autorouter_baseline::PgAutorouterBaselineStore;
@@ -131,7 +134,11 @@ use litellm_infra_postgres::mcp_settings::PgMcpSettingsRepo;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::platform_stats::PgPlatformStats;
-use litellm_infra_postgres::pools::{PgPools, failure_class};
+use litellm_infra_postgres::pool_auth::{
+    DbEndpoint, DbToken, DbTokenSource, PgCredential, RdsIamConfig,
+};
+use litellm_infra_postgres::pool_watchdog::{PoolWatchdog, RebuildReason, WatchdogConfig};
+use litellm_infra_postgres::pools::{self, PgPools, failure_class};
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_postgres::provider_budgets::PgProviderBudgetRepo;
@@ -150,6 +157,7 @@ use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
 use litellm_infra_postgres::spend_exports::PgSpendExports;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
+use litellm_infra_postgres::telemetry_reports::PgTelemetryReportStore;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_providers_anthropic::{BetaPolicy, SkillsDeps};
 use litellm_infra_providers_compat::adapter::CompatDeps;
@@ -201,6 +209,7 @@ use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_ports::tenancy::{CascadeMode, TenancyRepo};
 use litellm_util::secret::SecretValue;
+use rand::RngCore as _;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
@@ -209,11 +218,11 @@ use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
 
 use crate::config::{
-    self, BootstrapConfig, LoadedConfig, MetricsSection, OtlpSection, POSTGRES_LISTEN_URL,
-    POSTGRES_READ_REPLICA_URL, POSTGRES_URL, REDIS_URL, RedisTopology, SentrySection,
-    ServerSection, TASK_CONFIG_RELOADER, TASK_CONFIG_WATCHER, TASK_HEARTBEAT, TASK_READINESS_PROBE,
-    TASK_READINESS_PUBLISHER, TASK_SCHEDULER, UrlKind, check_drain_token, check_master_key,
-    check_metrics_token, redis_node_key,
+    self, BillingSection, BootstrapConfig, LoadedConfig, MetricsSection, OtlpSection,
+    POSTGRES_LISTEN_URL, POSTGRES_READ_REPLICA_URL, POSTGRES_URL, REDIS_URL, RdsIamSection,
+    RedisTopology, SentrySection, ServerSection, TASK_CONFIG_RELOADER, TASK_CONFIG_WATCHER,
+    TASK_HEARTBEAT, TASK_READINESS_PROBE, TASK_READINESS_PUBLISHER, TASK_SCHEDULER, UrlKind,
+    check_drain_token, check_master_key, check_metrics_token, redis_node_key,
 };
 use crate::console_assets;
 use crate::hot_reload::ConfigWatcher;
@@ -361,11 +370,14 @@ async fn run_db_init(path: &Path, log: &LogHandle) -> Result<ExitCode, StartupEr
     let boot = bootstrap(path, log)?;
     let cfg = &boot.loaded.config;
     let secrets = secrets_kek(cfg, &boot.http).await?;
-    let pools = PgPools::connect(&cfg.postgres.pools_config(
-        secrets.pg_url.clone(),
-        secrets.read_replica_url.clone(),
-        "litellm_db_init".to_owned(),
-    ))
+    let pools = PgPools::connect_with(
+        &cfg.postgres.pools_config(
+            secrets.pg_url.clone(),
+            secrets.read_replica_url.clone(),
+            "litellm_db_init".to_owned(),
+        ),
+        secrets.pg_credential.clone(),
+    )
     .await
     .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
     let initialized = init_empty(pools.admin()).await;
@@ -433,7 +445,7 @@ async fn run_billing_import(
     let pools = maintenance_pools(&boot, cfg, "litellm_billing_import").await?;
     // The partitions of this month and the coming ones, so no record lands in the DEFAULT
     // partition; a record of an earlier month needs the partition the restored database has.
-    ensure_partitions(&pools, cfg.billing.partition_lock_timeout).await?;
+    ensure_partitions(&pools, &cfg.billing).await?;
     let import = BillingImport::new(
         PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen)),
         PgIdempotencyRepo::new(&pools),
@@ -678,6 +690,9 @@ struct Secrets {
     pg_url: SecretValue,
     listen_url: SecretValue,
     read_replica_url: Option<SecretValue>,
+    /// How every PostgreSQL connection authenticates: the URLs' own credential, or RDS IAM tokens
+    /// (`[postgres.rds_iam]`).
+    pg_credential: PgCredential,
     redis: RedisMode,
     /// `auth.master_key`, length-checked.
     master_key: Option<SecretValue>,
@@ -866,7 +881,7 @@ async fn start(
             logout_hook: mcp_credentials.logout_hook(),
         },
         license_writer,
-        p8_core.invitation_delivery(),
+        |gate| p8_core.invitation_delivery(gate),
     )
     .await?;
     mcp_credentials.attach(&identity);
@@ -932,7 +947,7 @@ async fn start(
     )?;
     check_disabled_providers(cfg, &providers.registry, &boot.aliases)?;
     let search_providers = p9_wiring::search_providers(&providers.registry);
-    spec_reload_loop(&boot, attestations, life.tasks());
+    spec_reload_loop(&boot, attestations, p8_core.ops(), life.tasks());
     exchange_recording_notice(&boot, life.tasks());
     model_info_loop(
         cfg,
@@ -1124,6 +1139,13 @@ async fn start(
         keys: &keys,
     })
     .await?;
+    if let Some(flusher) = cache_backends.write_flusher(cfg) {
+        let tasks = life.tasks();
+        let stop = tasks.stop.clone();
+        tasks
+            .set
+            .spawn(async move { flusher.flush_periodically(stop.cancelled()).await });
+    }
     let cache_layers = cache_backends.flush_layers();
     let cache_l2 = Arc::clone(&cache_backends.l2) as Arc<dyn litellm_ports::cache_admin::KeyDelete>;
 
@@ -1302,6 +1324,7 @@ async fn start(
             |serving| Arc::clone(&serving.services.smart),
         ),
         test_routing_timeout: cfg.smart_routing.test_routing_timeout,
+        harness_session_ttl: p9_wiring::harness_session_ttl(cfg),
         beta_headers: p9_wiring::BetaHeadersParts {
             source: boot.beta_headers_source.clone(),
             limits: BetaHeaderLimits {
@@ -2085,6 +2108,10 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         attached,
         cfg.rag.query_limits(),
     ));
+    let precall_attached = Arc::new(litellm_app::inference::rag::VectorStorePreCall::over(
+        Arc::clone(&rag_attached) as Arc<dyn AttachedRuntime>,
+        cfg.rag.query_limits(),
+    ));
     let loaded_tokenizers = Arc::new(tokenizers(cfg)?);
     let gateway_plugins = p9_wiring::gateway_plugins(p9_wiring::PluginParts {
         cfg,
@@ -2117,7 +2144,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         semantic,
         plugins: gateway_plugins.bindings(),
         guardrails: p8.guardrails(),
-        attached: Arc::clone(&rag_attached) as Arc<dyn AttachedRuntime>,
+        attached: Arc::clone(&precall_attached) as Arc<dyn AttachedRuntime>,
         prompts: p9_wiring::prompt_expander(p9_wiring::PromptExpanderParts {
             pools,
             http: &boot.http,
@@ -2172,9 +2199,17 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             prompt_cache,
         }),
         shadow: shadow_staging,
+        agents: Arc::new(AgentReach {
+            repo: Arc::new(PgAgentRepo::new(
+                pools,
+                SystemTeamSealer::new(Arc::clone(&team_sealer), snapshot.clone()),
+            )),
+            grants: Arc::new(PgAgentGrants::new(pools)),
+        }),
     });
     p8.models().connect(&services);
     rag_attached.connect(&services);
+    precall_attached.connect(&services);
     // The embedder runs through the services the filter sits in, so it exists only now. The services
     // and the filter then hold each other for the life of the process.
     filter_embedder.set(Arc::new(UnbookedEmbedder::new(Arc::clone(&services))));
@@ -2470,6 +2505,14 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         Some(source) => Some(resolve_url(POSTGRES_READ_REPLICA_URL, source, pg, &bootstrap).await?),
         None => None,
     };
+    let pg_credential = pg_credential(
+        postgres.rds_iam.as_ref(),
+        [
+            (POSTGRES_URL, Some(&pg_url)),
+            (POSTGRES_LISTEN_URL, Some(&listen_url)),
+            (POSTGRES_READ_REPLICA_URL, read_replica_url.as_ref()),
+        ],
+    )?;
     let redis = match &cfg.redis.topology {
         RedisTopology::Single(source) => RedisMode::Single {
             url: resolve_url(REDIS_URL, source, UrlKind::Redis, &bootstrap).await?,
@@ -2508,6 +2551,7 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         pg_url,
         listen_url,
         read_replica_url,
+        pg_credential,
         redis,
         master_key,
         drain_token,
@@ -2601,6 +2645,68 @@ async fn resolve_master_key(
     Ok(value)
 }
 
+/// How the PostgreSQL connections authenticate ([用户裁定 2026-12-06：ruling 92]): with RDS IAM
+/// tokens when `[postgres.rds_iam]` is set, after every resolved URL passed
+/// `pools::check_iam_url` (no password, TLS required); otherwise with what the URLs carry.
+/// Every refusal is a PostgreSQL configuration error: it is reported under step `postgres`,
+/// not under the secret step that resolved the URLs.
+fn pg_credential(
+    iam: Option<&RdsIamSection>,
+    urls: [(&str, Option<&SecretValue>); 3],
+) -> Result<PgCredential, StartupError> {
+    let Some(iam) = iam else {
+        return Ok(PgCredential::Url);
+    };
+    for (key, url) in urls {
+        if let Some(url) = url {
+            pools::check_iam_url(url).map_err(|reason| {
+                fail(POSTGRES, Exit::Config, "postgres_rds_iam_invalid")(format!(
+                    "`{key}`: {reason}"
+                ))
+            })?;
+        }
+    }
+    let auth = AwsAuth::new(AwsAuthConfig {
+        region: iam.region.clone(),
+        static_keys: None,
+        role_arn: iam.role_arn.clone(),
+        external_id: iam.external_id.clone(),
+    })
+    .map_err(fail(POSTGRES, Exit::Config, "postgres_rds_iam_invalid"))?;
+    let issuer = RdsTokenIssuer::new(Arc::new(auth), &iam.region).map_err(fail(
+        POSTGRES,
+        Exit::Config,
+        "postgres_rds_iam_invalid",
+    ))?;
+    PgCredential::rds_iam(
+        Arc::new(RdsTokens(issuer)),
+        RdsIamConfig {
+            refresh_before: iam.refresh_before,
+            retry_interval: iam.retry_interval,
+        },
+    )
+    .map_err(fail(POSTGRES, Exit::Config, "postgres_rds_iam_invalid"))
+}
+
+/// The RDS signer of `infra-cloud-auth` as the token source of the pools.
+struct RdsTokens(RdsTokenIssuer);
+
+impl DbTokenSource for RdsTokens {
+    fn issue<'a>(&'a self, endpoint: &'a DbEndpoint) -> BoxFuture<'a, Result<DbToken, String>> {
+        Box::pin(async move {
+            let (password, expires_at) = self
+                .0
+                .issue(&endpoint.host, endpoint.port, &endpoint.user)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(DbToken {
+                password,
+                expires_at,
+            })
+        })
+    }
+}
+
 /// Resolves the connection URL at `key`. A resolved reference must have the URL syntax of its
 /// client (exit 2); an inline value was checked when the file was loaded. Errors never carry
 /// the value.
@@ -2635,11 +2741,14 @@ async fn postgres(
     seed: Option<&str>,
     specs: &[StoredSpec],
 ) -> Result<(PgPools, KekId), StartupError> {
-    let pools = PgPools::connect(&cfg.postgres.pools_config(
-        secrets.pg_url.clone(),
-        secrets.read_replica_url.clone(),
-        format!("litellm_{}", instance_suffix(heartbeat.instance)),
-    ))
+    let pools = PgPools::connect_with(
+        &cfg.postgres.pools_config(
+            secrets.pg_url.clone(),
+            secrets.read_replica_url.clone(),
+            format!("litellm_{}", instance_suffix(heartbeat.instance)),
+        ),
+        secrets.pg_credential.clone(),
+    )
     .await
     .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
     verify_schema(pools.admin()).await.map_err(|error| {
@@ -2651,7 +2760,7 @@ async fn postgres(
         fail(POSTGRES, exit, kind)(error)
     })?;
     check_durability(&pools, cfg.postgres.durability).await?;
-    ensure_partitions(&pools, cfg.billing.partition_lock_timeout).await?;
+    ensure_partitions(&pools, &cfg.billing).await?;
     let document = embedded::document().map_err(fail(POSTGRES, Exit::Other, "catalog_invalid"))?;
     let catalog = PgCatalogStore::new(&pools, Arc::new(UlidGen))
         .upsert_embedded(
@@ -2710,26 +2819,84 @@ async fn postgres(
 /// tables) ahead before the instance takes traffic (E-T12-1): until an admin instance's
 /// `partition_maintenance` runs, a settlement would otherwise land in a DEFAULT partition, which
 /// makes that month's creation fail for good.
-async fn ensure_partitions(pools: &PgPools, lock_timeout: Duration) -> Result<(), StartupError> {
-    let partitions = PgPartitionMaintenance::new(pools, lock_timeout, Arc::new(UlidGen));
+async fn ensure_partitions(pools: &PgPools, billing: &BillingSection) -> Result<(), StartupError> {
+    let partitions =
+        PgPartitionMaintenance::new(pools, billing.partition_lock_timeout, Arc::new(UlidGen));
     for t in PartitionedTable::ALL {
-        let created = partitions
-            .ensure_unfenced(t, partitions_ahead(t, DEFAULT_AHEAD_MONTHS))
-            .await
-            .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
-        tracing::info!(event = "partitions_ensured", table = t.name(), created);
+        ensure_table(
+            &partitions,
+            billing,
+            t,
+            partitions_ahead(t, DEFAULT_AHEAD_MONTHS),
+        )
+        .await?;
     }
     // The request log tables too: a row written before the first daily job run would sit in a DEFAULT
     // partition and make the creation of its day fail.
     for t in PartitionedTable::REQUEST_LOG {
-        let created = partitions
-            .ensure_unfenced(t, litellm_app::request_log::jobs::partitions_ahead(t))
-            .await
-            .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
-        tracing::info!(event = "partitions_ensured", table = t.name(), created);
+        let ahead = litellm_app::request_log::jobs::partitions_ahead(t);
+        ensure_table(&partitions, billing, t, ahead).await?;
     }
     Ok(())
 }
+
+/// The start-up `ensure` of one table ([协调方按推荐裁定 2026-12-06：ruling 133]). Instances that
+/// start together serialize on the table's advisory lock, so one may wait past `lock_timeout`
+/// while another creates its partitions: only that lock timeout is retried, after a doubling,
+/// jittered delay, up to `billing.partition_startup_attempts` attempts. Any other error, and the
+/// last timeout, fail the start-up (fail closed).
+async fn ensure_table(
+    partitions: &PgPartitionMaintenance,
+    billing: &BillingSection,
+    t: PartitionedTable,
+    ahead: i32,
+) -> Result<(), StartupError> {
+    let attempts = billing.partition_startup_attempts.get();
+    let mut attempt = 1;
+    loop {
+        match partitions.ensure_unfenced(t, ahead).await {
+            Ok(created) => {
+                tracing::info!(event = "partitions_ensured", table = t.name(), created);
+                return Ok(());
+            }
+            Err(error) if error.is_lock_timeout() && attempt < attempts => {
+                let delay = startup_retry_delay(billing.partition_startup_backoff, attempt);
+                tracing::warn!(
+                    event = "partition_ensure_retry",
+                    table = t.name(),
+                    attempt,
+                    attempts,
+                    delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+            Err(error) => {
+                return Err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed")(
+                    error,
+                ));
+            }
+        }
+    }
+}
+
+/// `backoff × 2^(attempt − 1)`, times a random factor from 0.5 to 1.5 so that instances that
+/// started together do not retry together (ruling 133).
+fn startup_retry_delay(backoff: Duration, attempt: u32) -> Duration {
+    let doubled =
+        backoff.saturating_mul(1 << attempt.saturating_sub(1).min(STARTUP_RETRY_DOUBLINGS));
+    let permille = STARTUP_RETRY_JITTER_MIN_PERMILLE
+        + rand::rngs::OsRng.next_u32() % (STARTUP_RETRY_JITTER_SPAN_PERMILLE + 1);
+    doubled.mul_f64(f64::from(permille) / f64::from(PERMILLE))
+}
+
+/// Most doublings of the start-up retry delay: 20 attempts double it at most 19 times.
+const STARTUP_RETRY_DOUBLINGS: u32 = 19;
+/// The jitter factor of the start-up retry delay, in thousandths: 500 to 1500.
+const STARTUP_RETRY_JITTER_MIN_PERMILLE: u32 = 500;
+const STARTUP_RETRY_JITTER_SPAN_PERMILLE: u32 = 1000;
+/// Thousandths in one.
+const PERMILLE: u32 = 1000;
 
 fn seed_failure(error: SeedError) -> StartupError {
     let (exit, kind) = match &error {
@@ -3000,10 +3167,12 @@ fn scheduler(
     jobs.register(Box::new(PlatformRetention {
         baseline: PgAutorouterBaselineStore::new(pools),
         rollups: PgSmartRollupStore::new(pools),
+        telemetry: PgTelemetryReportStore::new(pools),
         clock: SystemClock,
         days: PlatformRetentionDays {
             autorouter_baseline: cfg.retention.autorouter_baseline_days,
             smart_rollup_events: cfg.retention.smart_rollup_event_days,
+            telemetry_reports: cfg.retention.telemetry_report_days,
         },
     }));
     jobs.register(Box::new(litellm_app::jobs::ShadowEvalCloseJob {
@@ -3087,7 +3256,12 @@ fn billing_loops(
 
 /// The re-read of `providers.spec_dirs` and the attestations (a local loop of every instance, so
 /// each serves the same view of the appended specs).
-fn spec_reload_loop(boot: &Bootstrap, attestations: PgSpecAttestationRepo, tasks: Tasks<'_>) {
+fn spec_reload_loop(
+    boot: &Bootstrap,
+    attestations: PgSpecAttestationRepo,
+    ops: Arc<dyn OpsAlertWriter>,
+    tasks: Tasks<'_>,
+) {
     if boot.loaded.config.providers.spec_dirs.is_empty() {
         return;
     }
@@ -3095,6 +3269,7 @@ fn spec_reload_loop(boot: &Bootstrap, attestations: PgSpecAttestationRepo, tasks
     set.spawn(providers::reload_appended_specs(
         Arc::clone(&boot.appended),
         attestations,
+        ops,
         stop.clone(),
     ));
 }
@@ -3183,7 +3358,22 @@ fn spawn_tasks(
     let fault = cfg.server.fault_end_task.as_deref();
     let Tasks { stop, set } = tasks;
     let watcher = ConfigWatcher::new(loops.path.to_owned(), &boot.loaded, loops.log);
-    vec![
+    let watchdog = if cfg.postgres.watchdog.enabled {
+        Some(spawn_supervised(
+            set,
+            TASK_DB_WATCHDOG,
+            fault,
+            db_watchdog_loop(
+                pools.clone(),
+                cfg.postgres.watchdog.watchdog_config(),
+                Arc::clone(&loops.sidecar),
+                stop.clone(),
+            ),
+        ))
+    } else {
+        None
+    };
+    let mut supervised = vec![
         spawn_supervised(set, TASK_SCHEDULER, fault, jobs.run(stop.clone())),
         spawn_supervised(
             set,
@@ -3225,7 +3415,57 @@ fn spawn_tasks(
             run_publisher(readiness.handle.clone(), PUBLISH_INTERVAL, stop.clone()),
         ),
         spawn_supervised(set, TASK_CONFIG_WATCHER, fault, watcher.run(stop.clone())),
-    ]
+    ];
+    supervised.extend(watchdog);
+    supervised
+}
+
+/// The DB health watchdog's supervised loop.
+const TASK_DB_WATCHDOG: &str = "db_watchdog";
+
+/// The DB health watchdog (A.3.10, [用户裁定 2026-12-06：ruling 92]): one round per interval, the
+/// first after one interval as in the reference; every pool it rebuilds is an ERROR line and an
+/// ops alert through the DB failure sidecar.
+async fn db_watchdog_loop(
+    pools: PgPools,
+    cfg: WatchdogConfig,
+    sidecar: Arc<AlertSidecar>,
+    stop: CancellationToken,
+) {
+    let mut watchdog = match PoolWatchdog::new(pools, cfg) {
+        Ok(watchdog) => watchdog,
+        Err(error) => {
+            tracing::error!(event = "db_watchdog_not_started", %error);
+            return;
+        }
+    };
+    let mut ticker = tokio::time::interval(watchdog.interval());
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = ticker.tick() => {}
+        }
+        for rebuilt in watchdog.check().await {
+            let class = match rebuilt.reason {
+                RebuildReason::Unreachable(class) => class,
+                RebuildReason::ReadOnly => DbFailureClass::Connection,
+            };
+            tracing::error!(
+                event = "db_watchdog_pool_rebuilt",
+                pool = rebuilt.pool.as_str(),
+                reason = ?rebuilt.reason,
+                detail = %rebuilt.detail,
+            );
+            sidecar.observe(DbFailure {
+                operation: "db_watchdog",
+                class,
+                message: format!("pool {} rebuilt: {}", rebuilt.pool.as_str(), rebuilt.detail),
+                at: SystemClock.now(),
+            });
+        }
+    }
 }
 
 /// Spawns one supervised loop and returns its id with its name. The `server.fault_end_task`
@@ -3317,7 +3557,10 @@ fn pool_failure_class(error: &PoolError) -> Option<DbFailureClass> {
         PoolError::Connect(error) | PoolError::Acquire(error) | PoolError::Db(error) => {
             failure_class(error)
         }
-        PoolError::InvalidUrl | PoolError::Config(_) | PoolError::CloseTimeout { .. } => None,
+        PoolError::InvalidUrl
+        | PoolError::Config(_)
+        | PoolError::CloseTimeout { .. }
+        | PoolError::IamToken(_) => None,
     }
 }
 
@@ -3774,6 +4017,8 @@ async fn finish_calls(inference: InferenceHandles, remaining: Duration) {
 /// Names the old OpenTelemetry environment variables that are set. The gateway reads none of
 /// them: each one is reported with the `[telemetry.otlp]` key that replaces it, or as
 /// unsupported. Values are never read.
+/// Design §8.19.7: the old `OTEL_*` variables map to `[telemetry.otlp]` keys and are not read;
+/// only their names are, to say so. Listed in the strict scan's `CRATE_ENV_READS`.
 fn report_legacy_otel_variables() {
     for name in std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()) {
         match legacy_otel(&name) {
@@ -4072,11 +4317,14 @@ async fn maintenance_pools(
     application: &str,
 ) -> Result<PgPools, StartupError> {
     let secrets = secrets_kek(cfg, &boot.http).await?;
-    let pools = PgPools::connect(&cfg.postgres.pools_config(
-        secrets.pg_url.clone(),
-        secrets.read_replica_url.clone(),
-        application.to_owned(),
-    ))
+    let pools = PgPools::connect_with(
+        &cfg.postgres.pools_config(
+            secrets.pg_url.clone(),
+            secrets.read_replica_url.clone(),
+            application.to_owned(),
+        ),
+        secrets.pg_credential.clone(),
+    )
     .await
     .map_err(fail(POSTGRES, Exit::Dependency, "postgres_unreachable"))?;
     verify_schema(pools.admin()).await.map_err(|error| {

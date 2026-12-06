@@ -4,36 +4,38 @@
 //! `attackDetected` is a failure, never an allow.
 //!
 //! Billing is by text record. The unit size (1000 characters) and the free and paid tiers are
-//! from the design, not from the API reference, and are unverified. The price is not here: it
-//! comes from the catalog or an instance's price override.
+//! from the design, not from the API reference, and are unverified. Both tiers declare and report
+//! the record. The free tier states its price, an explicit 0.0 (ruling 14), so it is never priced
+//! by a missing catalog row. The paid tier's price comes from the catalog. An instance's price
+//! override replaces either.
 
-use std::num::NonZeroU64;
+use std::collections::BTreeMap;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::TextRef;
 use litellm_domain::guardrails::verdict::Verdict;
+use litellm_domain::money::UnitPrice;
 use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, Metering, ModeSet, ResolvedGuardrail, UnitBasis,
-    UnitRule,
+    Capabilities, DriverMetering, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::azure::{DEFAULT_CHUNK_CHARS, check_credential, post};
+use crate::azure::{
+    DEFAULT_CHUNK_CHARS, TEXT_RECORD_UNIT, check_credential, post, text_record_metering,
+    text_records,
+};
 use litellm_infra_guardrails_core::native::{
     blocked, checked_base, max_calls, pieces, within_bound,
 };
 
 const CATEGORY: &str = "azure_prompt_shield";
-const CHARS_PER_RECORD: u64 = 1000;
-const RECORD_UNIT: &str = "text_records";
-const CATALOG_PROVIDER: &str = "azure";
 const CATALOG_MODEL: &str = "prompt_shield";
 const CHUNK_RANGE: std::ops::RangeInclusive<usize> = 100..=1_000_000;
 
@@ -86,13 +88,6 @@ fn attack_detected(answer: &Value) -> Option<bool> {
         .as_bool()
 }
 
-fn records(chars: usize) -> u64 {
-    u64::try_from(chars)
-        .unwrap_or(u64::MAX)
-        .div_ceil(CHARS_PER_RECORD)
-        .max(1)
-}
-
 #[derive(Debug, Default)]
 pub struct AzurePromptShieldDriver;
 
@@ -118,23 +113,17 @@ impl GuardrailDriver for AzurePromptShieldDriver {
         }
     }
 
-    fn metering(&self, cfg: &ResolvedGuardrail) -> Option<Metering> {
-        let s = settings(cfg).ok()?;
-        let per_unit = NonZeroU64::new(CHARS_PER_RECORD)?;
-        Some(Metering {
-            provider: CATALOG_PROVIDER.to_owned(),
-            model: CATALOG_MODEL.to_owned(),
-            units: match s.tier {
-                CostTier::Free => Vec::new(),
-                CostTier::Paid => vec![UnitRule {
-                    unit: GuardrailUnitName::new(RECORD_UNIT),
-                    basis: UnitBasis::Chars { per_unit },
-                }],
-            },
-            in_spend: false,
-            free_on_failure: false,
-            unit_prices: Default::default(),
-        })
+    /// Metered in text records on both tiers; a config that does not parse is priced as the paid tier
+    /// (by the catalog), never as free.
+    fn metering(&self, cfg: &ResolvedGuardrail) -> DriverMetering {
+        let tier = parse::<Config>(cfg).map_or(CostTier::Paid, |wire| wire.cost_tier);
+        let unit_prices = match tier {
+            CostTier::Free => {
+                BTreeMap::from([(GuardrailUnitName::new(TEXT_RECORD_UNIT), UnitPrice::ZERO)])
+            }
+            CostTier::Paid => BTreeMap::new(),
+        };
+        DriverMetering::Metered(text_record_metering(CATALOG_MODEL, false, unit_prices))
     }
 
     fn check<'a>(
@@ -154,12 +143,10 @@ impl GuardrailDriver for AzurePromptShieldDriver {
             for piece in pieces {
                 let body = json!({ "userPrompt": piece.body, "documents": [] });
                 let answer = post(cx.cfg, cx.egress, &s.base, "text:shieldPrompt", &body).await?;
-                if s.tier == CostTier::Paid {
-                    cx.units.report(
-                        GuardrailUnitName::new(RECORD_UNIT),
-                        records(piece.body.chars().count()),
-                    );
-                }
+                cx.units.report(
+                    GuardrailUnitName::new(TEXT_RECORD_UNIT),
+                    text_records(piece.body.chars().count()),
+                );
                 match attack_detected(&answer) {
                     Some(true) => return Ok(blocked(self.name(), CATEGORY)),
                     Some(false) => {}

@@ -1669,6 +1669,14 @@ pub trait SearchToolRepo: Send + Sync {
         scope: AgentScope,
     ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchRepoError>> + Send;
 
+    /// The tools the live teams `teams` can see: each team organization's own tools and the
+    /// global ones granted to that organization or to the team itself. A team that is unknown or
+    /// deleted sees nothing.
+    fn list_visible_to_teams(
+        &self,
+        teams: &[TeamId],
+    ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchRepoError>> + Send;
+
     fn update(
         &self,
         audit: &AuditEntry,
@@ -1772,6 +1780,8 @@ pub struct NewHarnessSession {
     pub model_group: Option<litellm_domain::ids::ModelGroupId>,
     pub runner_id: String,
     pub expires_at: jiff::Timestamp,
+    /// The lifetime the session was reserved for (ruling 134).
+    pub max_session_seconds: u32,
     pub billing: SessionBillingState,
 }
 
@@ -1805,6 +1815,9 @@ pub struct StoredHarnessSession {
     pub last_turn_at: Option<jiff::Timestamp>,
     pub heartbeat_at: Option<jiff::Timestamp>,
     pub turn_started_at: Option<jiff::Timestamp>,
+    /// The session's lifetime as reserved and sent to the runner: the profile's
+    /// `max_session_seconds`, or the client's narrower `timeout_s` (ruling 134).
+    pub max_session_seconds: u32,
     pub billed_turns: u32,
     pub billed_seconds: u64,
     pub billing: Option<SessionBillingState>,

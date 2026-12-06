@@ -586,6 +586,17 @@ pub trait Provider: Send + Sync {
     fn id(&self) -> ProviderId;
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities;
 
+    /// The client keys outside a protocol type's own fields that this adapter takes in a
+    /// `protocol` request on `d` (user ruling 122): top-level names, and nested ones as dotted
+    /// paths without indices (`messages.cache_control`, `tools.max_uses`). The gateway refuses
+    /// every other such key before dispatch, for a protocol the adapter serves natively. By
+    /// default the deployment's parameter matrix lists the top-level names and no nested key is
+    /// taken; an adapter whose matrix does not describe every protocol it serves, or that takes
+    /// nested keys, lists them itself.
+    fn accepted_extra(&self, _protocol: Protocol, d: &DeploymentView<'_>) -> BTreeSet<String> {
+        self.capabilities(d).params.supported
+    }
+
     /// `key` as this adapter sends a plain API key; `None` when the adapter takes no such key or
     /// the key is malformed.
     fn credentials_for(&self, _key: &SecretValue) -> Option<ResolvedCredentials> {
@@ -1489,6 +1500,31 @@ pub trait VectorStoresProvider: Provider {
         file: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, DeleteOutcome>;
 
+    /// Replaces the attributes of an attached file. The reference serves it on the OpenAI wire
+    /// only; any other provider refuses it before anything is sent.
+    fn update_file_on<'a>(
+        &'a self,
+        _d: &'a DeploymentView<'a>,
+        _c: &'a ResolvedCredentials,
+        _store: &'a ProviderResourceRef,
+        _file: &'a ProviderResourceRef,
+        _request: &'a vector_stores::UpdateFileRequest,
+    ) -> ProviderFuture<'a, vector_stores::VectorStoreFile> {
+        Box::pin(std::future::ready(Err(not_sent_refusal())))
+    }
+
+    /// The parsed text of an attached file. The reference serves it on the OpenAI wire only; any
+    /// other provider refuses it before anything is sent.
+    fn file_content_on<'a>(
+        &'a self,
+        _d: &'a DeploymentView<'a>,
+        _c: &'a ResolvedCredentials,
+        _store: &'a ProviderResourceRef,
+        _file: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, vector_stores::VectorStoreFileContent> {
+        Box::pin(std::future::ready(Err(not_sent_refusal())))
+    }
+
     /// The query travels in the request body; only the store reference is part of the path.
     fn search_on<'a>(
         &'a self,
@@ -1510,13 +1546,19 @@ pub trait VectorStoresProvider: Provider {
         _store: &'a ProviderResourceRef,
         _call: Call<'a, VectorQuery>,
     ) -> UnaryResult<'a, vector_stores::SearchResponse> {
-        Box::pin(std::future::ready(Err(UpstreamError {
-            class: UpstreamErrorClass::BadRequest,
-            status: None,
-            provider_code: None,
-            retry_after: None,
-            sent: false,
-        })))
+        Box::pin(std::future::ready(Err(not_sent_refusal())))
+    }
+}
+
+/// The refusal of a vector store operation the provider does not serve: a bad request that was
+/// never sent.
+fn not_sent_refusal() -> UpstreamError {
+    UpstreamError {
+        class: UpstreamErrorClass::BadRequest,
+        status: None,
+        provider_code: None,
+        retry_after: None,
+        sent: false,
     }
 }
 
@@ -1722,6 +1764,18 @@ impl JoinedProvider {
                 | FrozenBody::Responses(_)
         )
     }
+
+    /// The protocols of the bodies [`JoinedProvider::base_serves`] sends to the base adapter.
+    fn base_serves_protocol(protocol: Protocol) -> bool {
+        matches!(
+            protocol,
+            Protocol::Chat
+                | Protocol::Messages
+                | Protocol::TextCompletion
+                | Protocol::Embeddings
+                | Protocol::Responses
+        )
+    }
 }
 
 impl Provider for JoinedProvider {
@@ -1759,6 +1813,15 @@ impl Provider for JoinedProvider {
             caps.usage_source.entry(protocol).or_insert(source);
         }
         caps
+    }
+
+    /// The keys of a protocol are the ones the adapter that serves it takes.
+    fn accepted_extra(&self, protocol: Protocol, d: &DeploymentView<'_>) -> BTreeSet<String> {
+        if Self::base_serves_protocol(protocol) {
+            self.base.accepted_extra(protocol, d)
+        } else {
+            self.families.accepted_extra(protocol, d)
+        }
     }
 
     fn proven_zero_statuses(&self, d: &DeploymentView<'_>) -> BTreeSet<u16> {

@@ -26,8 +26,11 @@ use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
 use litellm_domain::router::lar1::validate_type as validate_lar1_type;
 use litellm_domain::router::policy::{
-    Endpoint, check_extra_endpoints, validate_deployment_tags, validate_upstream_model,
+    Endpoint, check_extra_endpoints, check_failed_job_billing, check_transcription_models,
+    validate_deployment_tags,
+    validate_upstream_model,
 };
+use litellm_domain::usage::detail::EndpointFamily;
 use litellm_ports::admin::{
     DeploymentProbe, ListScope, ModelAdminRepo, ModelInfoSource, ModelPrices, ModelRepoError,
     ProbeError, ProviderDirectory,
@@ -960,6 +963,27 @@ where
                     .priced(d.owner_org, &d.provider, &d.upstream_model, family)
             }),
         );
+        fields.check(
+            "params.realtime_transcription_models",
+            check_transcription_models(&d.params, &|model| {
+                self.prices
+                    .priced(d.owner_org, &d.provider, model, EndpointFamily::Audio)
+            }),
+        );
+        let serves_video = if group.kind == ModelGroupKind::Wildcard {
+            self.providers.serves_video(d)
+        } else {
+            self.prices.priced(
+                d.owner_org,
+                &d.provider,
+                &d.upstream_model,
+                EndpointFamily::Video,
+            )
+        };
+        fields.check(
+            "params.failed_job_billing",
+            check_failed_job_billing(&d.params, serves_video),
+        );
         if let (Some(batch), Some(adapter)) = (
             d.params.embeddings_max_batch,
             self.providers.adapter_max_batch(d),
@@ -1301,6 +1325,12 @@ impl ProviderDirectory for RegistryDirectory {
             flags: None,
         };
         ports.provider().capabilities(&view).max_batch
+    }
+
+    fn serves_video(&self, deployment: &DeploymentRow) -> bool {
+        self.registry
+            .get(&ProviderId(deployment.provider.clone()))
+            .is_some_and(|ports| ports.families.video.is_some())
     }
 
     fn providers(&self) -> Vec<ProviderEntry> {

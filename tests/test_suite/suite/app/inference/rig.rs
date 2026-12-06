@@ -1357,6 +1357,18 @@ impl Rig {
         ));
         let smart = Arc::new(SwitchSmart::default());
         let shadow = Arc::new(SwitchShadow::default());
+        let agents = Arc::new(litellm_app::agents::AgentReach {
+            repo: Arc::new(litellm_infra_postgres::agents::PgAgentRepo::new(
+                &stack.pools,
+                litellm_app::agents::SystemTeamSealer::new(
+                    Arc::clone(&semantic_sealer),
+                    handle.clone(),
+                ),
+            )),
+            grants: Arc::new(litellm_infra_postgres::agents::PgAgentGrants::new(
+                &stack.pools,
+            )),
+        });
         let svc = PipelineServices {
             auth: ApiAuthenticator::new(stack.running.authenticator()),
             admission,
@@ -1424,6 +1436,7 @@ impl Rig {
             smart: Arc::clone(&smart) as Arc<dyn litellm_app::router::smart::hook::SmartRouting>,
             shadow: Arc::clone(&shadow)
                 as Arc<dyn litellm_app::router::smart::shadow_stage::ShadowStaging>,
+            agents,
         };
         let svc = Arc::new(svc);
         Rig {
@@ -1922,6 +1935,8 @@ pub(crate) struct StubChat {
     pub(in crate::app) no_prefill: AtomicBool,
     /// What each input token adds to the cost bound the stub reports (zero: a fixed bound).
     pub(in crate::app) bound_per_input_token: Mutex<rust_decimal::Decimal>,
+    /// The refusal the cost bound answers instead of a bound (`None`: it bounds the call).
+    pub(in crate::app) bound_refusal: Mutex<Option<litellm_domain::cost::bound::Unboundable>>,
     /// The assistant messages the next complete calls answer with, one per call (a message that
     /// carries `tool_calls` makes the call a tool-calling turn); a call with none left answers
     /// with the plain text `original`.
@@ -2011,6 +2026,7 @@ impl Default for StubChat {
             stream_options: AtomicBool::new(true),
             no_prefill: AtomicBool::new(false),
             bound_per_input_token: Mutex::new(rust_decimal::Decimal::ZERO),
+            bound_refusal: Mutex::new(None),
             answers: Mutex::new(VecDeque::new()),
         }
     }
@@ -2055,6 +2071,23 @@ impl litellm_ports::provider::Provider for StubChat {
         [422].into_iter().collect()
     }
 
+    /// Like a compat chat spec (user ruling 122): its matrix, and the client's `cache_control`
+    /// markers on messages and their parts.
+    fn accepted_extra(
+        &self,
+        protocol: litellm_ports::provider::Protocol,
+        d: &litellm_ports::provider::DeploymentView<'_>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut accepted = self.capabilities(d).params.supported;
+        if protocol == litellm_ports::provider::Protocol::Chat {
+            accepted.extend(
+                ["messages.cache_control", "messages.content.cache_control"]
+                    .map(str::to_owned),
+            );
+        }
+        accepted
+    }
+
     fn capabilities(
         &self,
         _: &litellm_ports::provider::DeploymentView<'_>,
@@ -2092,6 +2125,13 @@ impl litellm_ports::provider::CostBoundProvider for StubChat {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(frozen.raw.clone());
+        if let Some(refusal) = *self
+            .bound_refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return Err(refusal);
+        }
         let per_token = *self
             .bound_per_input_token
             .lock()
